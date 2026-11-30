@@ -1,3 +1,5 @@
 .repo-history-backups/
 .claude/
 
+config.bat
+node_modules
