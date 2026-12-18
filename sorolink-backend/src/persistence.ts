@@ -28,6 +28,7 @@ export class PersistenceCoordinator {
     try {
       await assertMigrationsCurrent(this.database);
       await this.database.readiness();
+      await this.repository.initialize();
       this.state = "ready";
     } catch (error) {
       this.state = "unavailable";
@@ -37,8 +38,15 @@ export class PersistenceCoordinator {
 
   async check(): Promise<boolean> {
     if (!this.database) return true;
+    if (this.state === "unavailable") return false;
     try { await this.database.readiness(); this.state = "ready"; return true; }
     catch { this.state = "unavailable"; return false; }
+  }
+
+  assertReadyForRuns(): void {
+    if (this.state === "unavailable") {
+      throw new Error("Persistence is unavailable; runs cannot be started");
+    }
   }
 
   async close(): Promise<void> { await this.database?.close(); }

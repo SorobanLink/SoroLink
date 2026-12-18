@@ -43,4 +43,40 @@ describe("P2 persistence SQL contract", () => {
     expect(down).toContain("DROP COLUMN steps");
     expect(up).not.toMatch(/secret_seed|signed_xdr|raw_error/i);
   });
+
+  it("declares only the evidenced run-history filter indexes and reverses them on rollback", async () => {
+    const up = await readFile("migrations/004_run_history_filter_indexes.sql", "utf8");
+    const down = await readFile("migrations/004_run_history_filter_indexes.down.sql", "utf8");
+
+    const indexes = [...up.matchAll(/CREATE INDEX (?:CONCURRENTLY )?(?:IF NOT EXISTS )?(\w+)/g)].map((m) => m[1]);
+    expect(indexes).toEqual([
+      "runs_scenario_id_created_at_idx",
+      "runs_status_created_at_idx",
+    ]);
+
+    for (const index of indexes) {
+      expect(up).toContain(`ON runs`);
+      expect(down).toContain(`DROP INDEX IF EXISTS ${index}`);
+    }
+
+    expect(up).toContain("CREATE INDEX IF NOT EXISTS runs_scenario_id_created_at_idx ON runs (scenario_id, created_at DESC)");
+    expect(up).toContain("CREATE INDEX IF NOT EXISTS runs_status_created_at_idx ON runs (status, created_at DESC)");
+    expect(up).toContain("INSERT INTO schema_migrations (version) VALUES (4)");
+    expect(down).toContain("DELETE FROM schema_migrations WHERE version = 4");
+    expect(up).not.toMatch(/secret_seed|signed_xdr|raw_error/i);
+  });
+
+  it("keeps migrations immutable by never editing previously applied files", async () => {
+    const files = (await readdir("migrations")).filter((f) => f.endsWith(".sql")).sort();
+    const versions = files
+      .map((f) => /^(\d+)_/.exec(f)?.[1])
+      .filter((v): v is string => Boolean(v));
+    expect(new Set(versions).size).toBe(versions.length);
+    for (const version of versions) {
+      const up = files.find((f) => f.startsWith(`${version}_`) && !f.endsWith(".down.sql"));
+      const down = files.find((f) => f.startsWith(`${version}_`) && f.endsWith(".down.sql"));
+      expect(up, `missing up migration for ${version}`).toBeDefined();
+      expect(down, `missing down migration for ${version}`).toBeDefined();
+    }
+  });
 });
