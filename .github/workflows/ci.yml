@@ -27,6 +27,40 @@ jobs:
       - run: npm run check
       - run: npm run build
 
+  backend-benchmark:
+    name: Backend benchmark
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        # Explicit bash enables pipefail, so tee cannot hide a failed comparison.
+        shell: bash
+        working-directory: sorolink-backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sorolink-backend/package-lock.json
+      - run: npm ci
+      - name: Run benchmark
+        run: |
+          mkdir benchmark-results
+          cp benchmarks/baseline.json benchmark-results/baseline.json
+          npm run --silent bench:stores -- 834 20 > benchmark-results/current.json
+      # Read by benchmark-comment.yml, which posts the comparison on the PR.
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results
+          path: sorolink-backend/benchmark-results/
+          retention-days: 7
+          overwrite: true
+      - name: Compare with baseline
+        run: npm run --silent bench:compare -- benchmark-results/baseline.json benchmark-results/current.json | tee -a "$GITHUB_STEP_SUMMARY"
+
   frontend:
     name: Frontend checks
     runs-on: ubuntu-latest
