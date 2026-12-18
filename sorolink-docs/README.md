@@ -8,6 +8,7 @@ The documentation source for the SoroLink project.
 - [System architecture](./ARCHITECTURE.md)
 - [Backend API contract](./API.md)
 - [Scenario format](./SCENARIOS.md)
+- [Scenario security best practices](./SCENARIO_SECURITY.md)
 - [Terminology glossary](./GLOSSARY.md)
 - [Issued asset payment lifecycle](./LIFECYCLE_ISSUED_ASSET_PAYMENT.md)
 - [Contributor backlog](./BACKLOG.md)

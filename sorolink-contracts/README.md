@@ -23,3 +23,18 @@ when an MVP scenario demonstrates a genuine on-chain requirement.
 
 Read the [Soroban fixture design gate](./DESIGN.md) before proposing contract
 code.
+
+## Tooling
+
+The [Stellar CLI integration guide](./STELLAR_CLI.md) explains how the Stellar
+CLI (`stellar contract`, formerly Soroban CLI) complements SoroLink: the CLI
+handles contract deployment and network interaction, while SoroLink runs
+scenario tests against the deployed contract.
+
+## Reference contracts
+
+- [`contracts/hello-world`](./contracts/hello-world/src/lib.rs) — a minimal
+  Soroban `hello(name: String) -> String` contract used as a reference fixture
+  for contributors building contract test scenarios. It is built and tested by
+  CI (`cargo build --target wasm32-unknown-unknown --release` and `cargo test`)
+  but is **not** deployed to Testnet by CI.
