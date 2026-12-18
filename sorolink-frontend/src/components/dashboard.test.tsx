@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, cleanup, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { Dashboard, QUICK_START_URL, SCENARIO_SKELETON_ROWS, filterScenario, formatStepDuration, getPollingDelay, truncateHash } from "./dashboard";
+import { Dashboard, QUICK_START_URL, SCENARIO_SKELETON_ROWS, compareVersions, filterScenario, formatStepDuration, getPollingDelay, truncateHash } from "./dashboard";
 import * as api from "@/lib/api";
 import { type RunReport } from "@/lib/api";
 
@@ -1544,10 +1544,6 @@ describe("Scenario search by keyword (#7)", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     mockSearchParams = new URLSearchParams();
-describe("Collapsible step sections in run report (#14)", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    mockSearchParams = new URLSearchParams("?runId=run-123");
     vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
   });
 
@@ -1565,64 +1561,6 @@ describe("Collapsible step sections in run report (#14)", () => {
     return screen.getByRole("searchbox", { name: "Search scenarios by name, ID, or description" });
   }
 
-  it("renders an accessible, labelled search input above the scenario list", async () => {
-    const input = await renderLoaded();
-    expect(input.getAttribute("type")).toBe("search");
-    expect(screen.getByLabelText("Search scenarios by name, ID, or description")).toBe(input);
-    const grid = screen.getByRole("tabpanel");
-    expect(input.compareDocumentPosition(grid) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
-
-  it("filters in real time by case-insensitive substring of the scenario ID", async () => {
-    const input = await renderLoaded();
-    fireEvent.change(input, { target: { value: "MISSING-TRUST" } });
-
-    expect(screen.getByText("01 AVAILABLE")).toBeDefined();
-    expect(screen.getAllByText("Missing trustline").length).toBeGreaterThan(0);
-    expect(screen.queryByText("XLM payment")).toBeNull();
-    expect(screen.queryByText("Issued asset payment")).toBeNull();
-  });
-
-  it("filters by case-insensitive substring of the description and updates the count", async () => {
-    const input = await renderLoaded();
-    fireEvent.change(input, { target: { value: "testusd" } });
-
-    expect(screen.getByText("01 AVAILABLE")).toBeDefined();
-    expect(screen.getAllByText("Issued asset payment").length).toBeGreaterThan(0);
-    expect(screen.queryByText("Missing trustline")).toBeNull();
-
-    fireEvent.change(input, { target: { value: "RECIPIENT" } });
-    expect(screen.getByText("03 AVAILABLE")).toBeDefined();
-  });
-
-  it("restores the full list when the input is cleared", async () => {
-    const input = await renderLoaded();
-    fireEvent.change(input, { target: { value: "xlm-payment" } });
-    expect(screen.getByText("01 AVAILABLE")).toBeDefined();
-
-    fireEvent.change(input, { target: { value: "" } });
-    expect(screen.getByText("03 AVAILABLE")).toBeDefined();
-    expect(screen.getAllByText("XLM payment").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Issued asset payment").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Missing trustline").length).toBeGreaterThan(0);
-  });
-
-  it("restores the full list via the Clear search button", async () => {
-    const input = await renderLoaded();
-    fireEvent.change(input, { target: { value: "trustline" } });
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
-
-    expect((input as HTMLInputElement).value).toBe("");
-    expect(screen.getByText("03 AVAILABLE")).toBeDefined();
-  });
-
-  it("shows a helpful message when nothing matches", async () => {
-    const input = await renderLoaded();
-    fireEvent.change(input, { target: { value: "no-such-scenario" } });
-
-    expect(screen.getByText("00 AVAILABLE")).toBeDefined();
-    expect(screen.getByText("No scenarios found")).toBeDefined();
-    expect(screen.getByText(/No scenarios match "no-such-scenario"/)).toBeDefined();
   it("renders an accessible, labelled search input above the scenario list", async () => {
     const input = await renderLoaded();
     expect(input.getAttribute("type")).toBe("search");
@@ -1874,5 +1812,179 @@ describe("Scenario list loading skeleton (#18)", () => {
 
     expect(screen.queryAllByTestId("scenario-skeleton")).toHaveLength(0);
     expect(screen.getAllByText("XLM payment").length).toBeGreaterThan(0);
+  });
+});
+
+describe("Scenario version filter (#146)", () => {
+  const versionedScenarios: api.ScenarioSummary[] = [
+    { ...mockScenarios[0], version: "1.9.0", contentHash: "hash-1-9" },
+    { ...mockScenarios[0], version: "1.10.0", contentHash: "hash-1-10" },
+    mockScenarios[1],
+  ];
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockSearchParams = new URLSearchParams();
+    vi.spyOn(api, "listScenarios").mockResolvedValue(versionedScenarios);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("compares versions numerically", () => {
+    expect(compareVersions("1.10.0", "1.9.0")).toBeGreaterThan(0);
+    expect(compareVersions("1.9.9", "2.0.0")).toBeLessThan(0);
+    expect(compareVersions("1.0.0", "1.0.0")).toBe(0);
+  });
+
+  it("shows only the latest version of each scenario by default", async () => {
+    render(<Dashboard />);
+    await screen.findByText("02 AVAILABLE");
+
+    expect(screen.getByText("V1.10.0")).toBeDefined();
+    expect(screen.queryByText("V1.9.0")).toBeNull();
+    expect(screen.getByRole("button", { name: "Show all versions" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("reveals older versions with the toggle and hides them again", async () => {
+    render(<Dashboard />);
+    await screen.findByText("02 AVAILABLE");
+
+    const toggle = screen.getByRole("button", { name: "Show all versions" });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("03 AVAILABLE")).toBeDefined();
+    const latest = screen.getByText("V1.10.0");
+    const older = screen.getByText("V1.9.0");
+    expect(latest.compareDocumentPosition(older) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(older);
+    expect(older.closest(".scenario-card")).toHaveClass("selected");
+    expect(latest.closest(".scenario-card")).not.toHaveClass("selected");
+
+    fireEvent.click(toggle);
+    expect(screen.getByText("02 AVAILABLE")).toBeDefined();
+    expect(screen.queryByText("V1.9.0")).toBeNull();
+    expect(screen.getByText("V1.10.0").closest(".scenario-card")).toHaveClass("selected");
+  });
+
+  it("requests the exact version when an older one is run", async () => {
+    const startRunMock = vi.spyOn(api, "startRun").mockResolvedValue({
+      ...mockRun,
+      scenarioId: "xlm-payment",
+      scenarioVersion: "1.9.0",
+    });
+
+    render(<Dashboard />);
+    await screen.findByText("02 AVAILABLE");
+    fireEvent.click(screen.getByRole("button", { name: "Show all versions" }));
+    fireEvent.click(screen.getByText("V1.9.0"));
+    fireEvent.click(screen.getByRole("button", { name: /run on testnet/i }));
+
+    await waitFor(() => {
+      expect(startRunMock).toHaveBeenCalledWith("xlm-payment", expect.any(String), "1.9.0");
+    });
+  });
+});
+
+describe("Running elapsed time counter (#148)", () => {
+  const baseTime = new Date("2026-10-16T12:00:00.000Z").getTime();
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockSearchParams = new URLSearchParams();
+    vi.useFakeTimers();
+    vi.setSystemTime(baseTime);
+    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    mockSearchParams = new URLSearchParams();
+  });
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  it("ticks every second while running, stops at a terminal state, and resets for a new run", async () => {
+    let current: RunReport = mockRun;
+    let runCount = 0;
+    vi.spyOn(api, "startRun").mockImplementation(async () => {
+      runCount += 1;
+      current = {
+        ...mockRun,
+        id: `run-${runCount}`,
+        scenarioId: "xlm-payment",
+        status: "running",
+        createdAt: new Date().toISOString(),
+      };
+      return current;
+    });
+    vi.spyOn(api, "getRun").mockImplementation(async () => ({ ...current }));
+
+    render(<Dashboard />);
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", { name: /run on testnet/i }));
+    await advance(0);
+    expect(screen.getByTestId("run-progress")).toHaveTextContent("Running… 0s");
+
+    await advance(1000);
+    expect(screen.getByTestId("run-progress")).toHaveTextContent("Running… 1s");
+    await advance(1000);
+    expect(screen.getByTestId("run-progress")).toHaveTextContent("Running… 2s");
+
+    // The next poll observes the terminal state
+    current = { ...current, status: "passed", completedAt: new Date(baseTime + 2000).toISOString() };
+    await advance(8000);
+    expect(screen.queryByTestId("run-progress")).toBeNull();
+    expect(screen.getByTestId("run-duration").textContent).toBe("2s");
+    await advance(10_000);
+    expect(screen.getByTestId("run-duration").textContent).toBe("2s");
+
+    fireEvent.click(screen.getByRole("button", { name: "Run again" }));
+    await advance(0);
+    expect(screen.getByTestId("run-progress")).toHaveTextContent("Running… 0s");
+    await advance(1000);
+    expect(screen.getByTestId("run-progress")).toHaveTextContent("Running… 1s");
+  });
+
+  it("shows no counter before the run reaches the running state", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-123");
+    vi.spyOn(api, "getRun").mockResolvedValue({ ...mockRun, status: "validating" });
+
+    render(<Dashboard />);
+    await advance(0);
+
+    expect(screen.getByTestId("run-progress").textContent).toBe("Validating");
+  });
+
+  it("clears its interval on unmount", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-123");
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      status: "running",
+      createdAt: new Date(baseTime).toISOString(),
+    });
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+
+    const { unmount } = render(<Dashboard />);
+    await advance(0);
+    expect(screen.getByTestId("run-progress")).toHaveTextContent("Running… 0s");
+
+    const tick = setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 1000);
+    expect(tick).toBeGreaterThanOrEqual(0);
+    const intervalId = setIntervalSpy.mock.results[tick].value;
+    expect(clearIntervalSpy).not.toHaveBeenCalledWith(intervalId);
+
+    unmount();
+    expect(clearIntervalSpy).toHaveBeenCalledWith(intervalId);
   });
 });

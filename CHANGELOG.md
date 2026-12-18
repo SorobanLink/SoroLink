@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Dashboard shows only the latest version of each scenario by default, with a "Show all versions" toggle
+- Dashboard shows a live elapsed time counter while a run is in progress
+- Design documents for Soroban WASM artifact handling and the `contractState` assertion
+
 ## [0.2.0] - 2026-10-07
 
 ### Added

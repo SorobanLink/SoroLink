@@ -83,7 +83,7 @@ export async function listScenarios(signal?: AbortSignal): Promise<ScenarioSumma
   return data.items;
 }
 
-export function startRun(scenarioId: string, idempotencyKey?: string): Promise<RunReport> {
+export function startRun(scenarioId: string, idempotencyKey?: string, scenarioVersion?: string): Promise<RunReport> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (idempotencyKey) {
     headers["idempotency-key"] = idempotencyKey;
@@ -91,7 +91,7 @@ export function startRun(scenarioId: string, idempotencyKey?: string): Promise<R
   return request("/api/backend/api/v1/runs", {
     method: "POST",
     headers,
-    body: JSON.stringify({ scenarioId, inputs: {} }),
+    body: JSON.stringify({ scenarioId, ...(scenarioVersion ? { scenarioVersion } : {}), inputs: {} }),
   }, isRunReport);
 }
 
