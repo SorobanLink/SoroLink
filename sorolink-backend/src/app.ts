@@ -8,7 +8,7 @@ import { DatabaseUnavailableError } from "./database.js";
 import { openApiDocument } from "./openapi.js";
 import { FixedWindowRateLimiter } from "./rate-limiter.js";
 import { RunService, type RunLifecycleLogger } from "./run-service.js";
-import { InMemoryRunStore, type RunExportRow } from "./run-store.js";
+import { InMemoryRunStore, type RunExportRow, type RunHistoryCursor, type RunHistoryFilter } from "./run-store.js";
 import { parseScenario, prepareScenario, parseScenarioSchemaOnly, prepareScenarioSchemaOnly, canonicalJson } from "./scenario-loader.js";
 import { scenarioSchemaV1, ScenarioValidationError, semverVersion } from "./scenario-schema.js";
 import { createScenarioRegistry } from "./scenarios.js";
@@ -120,8 +120,20 @@ const runsListQuerySchema = {
   properties: {
     limit: { type: "string", minLength: 1, maxLength: 10 },
     offset: { type: "string", minLength: 1, maxLength: 10 },
+    cursor: { type: "string", minLength: 1, maxLength: 512 },
+    status: { type: "string", minLength: 1, maxLength: 32 },
+    scenarioId: { type: "string", minLength: 1, maxLength: 64, pattern: "^[a-z0-9-]+$" },
+    createdAfter: { type: "string", minLength: 1, maxLength: 64 },
+    createdBefore: { type: "string", minLength: 1, maxLength: 64 },
   },
 } as const;
+
+/** Issue #230: terminal run statuses accepted by the run-history status filter. */
+const RUN_HISTORY_STATUSES = ["passed", "failed", "cancelled"] as const;
+type RunHistoryStatus = (typeof RUN_HISTORY_STATUSES)[number];
+
+/** Issue #232: strict UTC ISO-8601 timestamp pattern (Z or explicit offset). */
+const UTC_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 const exportQuerySchema = {
   type: "object",
@@ -419,8 +431,26 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
 
   // ── Issue #41: paginated runs listing ─────────────────────────────────────
-  app.get<{ Querystring: { limit?: string; offset?: string } }>("/api/v1/runs", { schema: { querystring: runsListQuerySchema } }, async (request, reply) => {
-    const { limit: rawLimit, offset: rawOffset } = request.query;
+  app.get<{
+    Querystring: {
+      limit?: string;
+      offset?: string;
+      cursor?: string;
+      status?: string;
+      scenarioId?: string;
+      createdAfter?: string;
+      createdBefore?: string;
+    };
+  }>("/api/v1/runs", { schema: { querystring: runsListQuerySchema } }, async (request, reply) => {
+    const {
+      limit: rawLimit,
+      offset: rawOffset,
+      cursor: rawCursor,
+      status: rawStatus,
+      scenarioId: rawScenarioId,
+      createdAfter: rawCreatedAfter,
+      createdBefore: rawCreatedBefore,
+    } = request.query;
     const limit = rawLimit === undefined ? RUNS_PAGE_DEFAULT_LIMIT : parseIntegerText(rawLimit, 1, RUNS_PAGE_MAX_LIMIT);
     if (limit === undefined) {
       return reply.code(400).send(apiError("INVALID_REQUEST", `limit must be an integer between 1 and ${RUNS_PAGE_MAX_LIMIT}.`, request.id, [`limit: received "${rawLimit}"`]));
@@ -429,12 +459,66 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     if (offset === undefined) {
       return reply.code(400).send(apiError("INVALID_REQUEST", `offset must be an integer between 0 and ${RUNS_PAGE_MAX_OFFSET}.`, request.id, [`offset: received "${rawOffset}"`]));
     }
-    const page = await runs.list(limit, offset);
+
+    // Issue #230: terminal status filter.
+    let status: RunHistoryStatus | undefined;
+    if (rawStatus !== undefined) {
+      if (!(RUN_HISTORY_STATUSES as readonly string[]).includes(rawStatus)) {
+        return reply.code(400).send(apiError("INVALID_REQUEST", `status must be one of: ${RUN_HISTORY_STATUSES.join(", ")}.`, request.id, [`status: received "${rawStatus}"`]));
+      }
+      status = rawStatus as RunHistoryStatus;
+    }
+
+    // Issue #231: scenario ID filter (shape already enforced by the query schema).
+    const scenarioId = rawScenarioId;
+
+    // Issue #232: creation-time bounds. `createdAfter` is inclusive, `createdBefore` is exclusive.
+    let createdAfterMs: number | undefined;
+    if (rawCreatedAfter !== undefined) {
+      createdAfterMs = parseUtcTimestamp(rawCreatedAfter);
+      if (createdAfterMs === undefined) {
+        return reply.code(400).send(apiError("INVALID_REQUEST", "createdAfter must be a valid UTC ISO-8601 timestamp.", request.id, [`createdAfter: received "${rawCreatedAfter}"`]));
+      }
+    }
+    let createdBeforeMs: number | undefined;
+    if (rawCreatedBefore !== undefined) {
+      createdBeforeMs = parseUtcTimestamp(rawCreatedBefore);
+      if (createdBeforeMs === undefined) {
+        return reply.code(400).send(apiError("INVALID_REQUEST", "createdBefore must be a valid UTC ISO-8601 timestamp.", request.id, [`createdBefore: received "${rawCreatedBefore}"`]));
+      }
+    }
+    if (createdAfterMs !== undefined && createdBeforeMs !== undefined && createdAfterMs >= createdBeforeMs) {
+      return reply.code(400).send(apiError("INVALID_REQUEST", "createdAfter must be earlier than createdBefore.", request.id, ["createdAfter must be earlier than createdBefore"]));
+    }
+
+    // Issue #233: opaque cursor pagination alongside the existing offset contract.
+    let cursor: RunHistoryCursor | undefined;
+    if (rawCursor !== undefined) {
+      cursor = decodeRunHistoryCursor(rawCursor);
+      if (cursor === undefined) {
+        return reply.code(400).send(apiError("INVALID_REQUEST", "cursor is not a valid pagination cursor.", request.id, ["cursor: malformed"]));
+      }
+    }
+    if (cursor !== undefined && rawOffset !== undefined) {
+      return reply.code(400).send(apiError("INVALID_REQUEST", "cursor and offset cannot be combined.", request.id, ["cursor and offset cannot be combined"]));
+    }
+
+    const filter: RunHistoryFilter = {
+      ...(status !== undefined && { status }),
+      ...(scenarioId !== undefined && { scenarioId }),
+      ...(createdAfterMs !== undefined && { createdAfterMs }),
+      ...(createdBeforeMs !== undefined && { createdBeforeMs }),
+    };
+    const page = await runs.list(limit, offset, filter, cursor);
+    const nextCursor = page.hasMore && page.items.length > 0
+      ? encodeRunHistoryCursor({ createdAtMs: Date.parse(page.items[page.items.length - 1]!.createdAt), id: page.items[page.items.length - 1]!.id })
+      : undefined;
     return {
       items: page.items.map((run) => withRetentionMetadata(run, options.config.runRetentionMs)),
       limit,
       offset,
       ...(page.hasMore && { nextOffset: offset + page.items.length }),
+      ...(nextCursor !== undefined && { nextCursor }),
     };
   });
 
@@ -634,6 +718,33 @@ function parseBoundedInt(value: string, minimum: number, maximum: number): numbe
 function parseIntegerText(value: string, minimum: number, maximum: number): number | undefined {
   if (!/^(0|[1-9][0-9]*)$/.test(value)) return undefined;
   return parseBoundedInt(value, minimum, maximum);
+}
+
+/** Issue #232: parse a strict UTC ISO-8601 timestamp into epoch milliseconds. */
+function parseUtcTimestamp(value: string): number | undefined {
+  if (!UTC_TIMESTAMP_PATTERN.test(value)) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Issue #233: encode the stable ordering key (createdAt, id) as an opaque cursor. */
+function encodeRunHistoryCursor(cursor: RunHistoryCursor): string {
+  return Buffer.from(JSON.stringify([cursor.createdAtMs, cursor.id]), "utf8").toString("base64url");
+}
+
+/** Issue #233: decode an opaque cursor, returning undefined for malformed input. */
+function decodeRunHistoryCursor(raw: string): RunHistoryCursor | undefined {
+  if (!/^[A-Za-z0-9_-]+$/.test(raw)) return undefined;
+  try {
+    const decoded = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
+    if (!Array.isArray(decoded) || decoded.length !== 2) return undefined;
+    const [createdAtMs, id] = decoded as [unknown, unknown];
+    if (typeof createdAtMs !== "number" || !Number.isFinite(createdAtMs)) return undefined;
+    if (typeof id !== "string" || id.length === 0) return undefined;
+    return { createdAtMs, id };
+  } catch {
+    return undefined;
+  }
 }
 
 // ── Issue #43: structured logging helpers ─────────────────────────────────
