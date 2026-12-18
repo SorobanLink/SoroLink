@@ -74,12 +74,23 @@ interface BuildAppOptions {
   readinessChecks?: { horizon?: ReadinessCheck; database?: ReadinessCheck };
 }
 
+/** Issue #145: run tagging bounds. */
+const RUN_TAG_MAX_COUNT = 10;
+const RUN_TAG_MAX_LENGTH = 32;
+const RUN_TAG_PATTERN = "^[a-z0-9][a-z0-9._-]*$";
+
 const runBodySchema = {
   type: "object", additionalProperties: false, required: ["scenarioId"],
   properties: {
     scenarioId: { type: "string", minLength: 1, maxLength: 64, pattern: "^[a-z0-9-]+$" },
     scenarioVersion: semverVersion,
     inputs: { type: "object", additionalProperties: false, default: {} },
+    tags: {
+      type: "array",
+      maxItems: RUN_TAG_MAX_COUNT,
+      uniqueItems: true,
+      items: { type: "string", minLength: 1, maxLength: RUN_TAG_MAX_LENGTH, pattern: RUN_TAG_PATTERN },
+    },
   },
 } as const;
 
@@ -120,6 +131,7 @@ const runsListQuerySchema = {
   properties: {
     limit: { type: "string", minLength: 1, maxLength: 10 },
     offset: { type: "string", minLength: 1, maxLength: 10 },
+    tag: { type: "string", minLength: 1, maxLength: RUN_TAG_MAX_LENGTH, pattern: RUN_TAG_PATTERN },
   },
 } as const;
 
@@ -167,6 +179,9 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-request-id", request.id);
+    // Issue #147: expose the correlation ID to downstream Horizon calls and
+    // structured log lines emitted while this request is being handled.
+    requestContext.run(request.id, () => undefined);
   });
   app.addContentTypeParser(["application/yaml", "application/x-yaml", "text/yaml"], { parseAs: "string" }, (_request, body, done) => done(null, body));
   // Issue #77: fastify's default text/plain parser would otherwise accept
@@ -217,6 +232,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   const ledger = options.ledger ?? new StellarTestnetGateway(options.config.horizonUrl, options.config.friendbotUrl, {
     fundingConcurrency: options.config.maxConcurrentFriendbotRequests,
     horizonCircuitBreaker: horizonCircuit,
+    // Issue #147: propagate the originating request correlation ID to Horizon calls.
+    requestIdProvider: () => currentRequestId(),
   });
   const runs = new RunService(persistence.runStore ?? new InMemoryRunStore(options.config.maxStoredRuns, options.config.runRetentionMs, clock), ledger, {
     maxConcurrentRuns: options.config.maxConcurrentRuns, runTimeoutMs: options.config.runTimeoutMs, stepTimeoutMs: options.config.stepTimeoutMs,
@@ -347,8 +364,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
 
   // ── Issue #71: exact version run creation + Issue #72: idempotency ────────
-  app.post<{ Body: { scenarioId: string; scenarioVersion?: string; inputs?: Record<string, never> } }>("/api/v1/runs", { schema: { body: runBodySchema } }, async (request, reply) => {
-    const { scenarioId, scenarioVersion } = request.body;
+  app.post<{ Body: { scenarioId: string; scenarioVersion?: string; inputs?: Record<string, never>; tags?: string[] } }>("/api/v1/runs", { schema: { body: runBodySchema } }, async (request, reply) => {
+    const { scenarioId, scenarioVersion, tags } = request.body;
 
     // Resolve the scenario from the active catalogue source (issue #71).
     let scenario: ValidatedScenario | undefined;
@@ -380,8 +397,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     // Idempotency (issue #72).
     const idempotencyKey = extractIdempotencyKey(request.headers["idempotency-key"]);
     if (idempotencyKey) {
-      const fingerprint = requestFingerprint({ scenarioId, scenarioVersion });
-      const outcome = idempotency.insert(idempotencyKey, fingerprint, () => runs.start(scenario, request.id));
+      const fingerprint = requestFingerprint({ scenarioId, scenarioVersion, ...(tags !== undefined && { tags }) });
+      const outcome = idempotency.insert(idempotencyKey, fingerprint, () => runs.start(scenario, request.id, { tags }));
       if (outcome.status === "conflict") {
         return reply.code(409).send(apiError("IDEMPOTENCY_CONFLICT", "The Idempotency-Key was already used with a different request body.", request.id));
       }
@@ -393,7 +410,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       return reply.code(202).send(await outcome.entry.result);
     }
 
-    return reply.code(202).send(await runs.start(scenario, request.id));
+    return reply.code(202).send(await runs.start(scenario, request.id, { tags }));
   });
 
   app.post("/api/v1/runs/definitions", async (request, reply) => {
@@ -419,8 +436,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
 
   // ── Issue #41: paginated runs listing ─────────────────────────────────────
-  app.get<{ Querystring: { limit?: string; offset?: string } }>("/api/v1/runs", { schema: { querystring: runsListQuerySchema } }, async (request, reply) => {
-    const { limit: rawLimit, offset: rawOffset } = request.query;
+  app.get<{ Querystring: { limit?: string; offset?: string; tag?: string } }>("/api/v1/runs", { schema: { querystring: runsListQuerySchema } }, async (request, reply) => {
+    const { limit: rawLimit, offset: rawOffset, tag } = request.query;
     const limit = rawLimit === undefined ? RUNS_PAGE_DEFAULT_LIMIT : parseIntegerText(rawLimit, 1, RUNS_PAGE_MAX_LIMIT);
     if (limit === undefined) {
       return reply.code(400).send(apiError("INVALID_REQUEST", `limit must be an integer between 1 and ${RUNS_PAGE_MAX_LIMIT}.`, request.id, [`limit: received "${rawLimit}"`]));
@@ -429,11 +446,12 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     if (offset === undefined) {
       return reply.code(400).send(apiError("INVALID_REQUEST", `offset must be an integer between 0 and ${RUNS_PAGE_MAX_OFFSET}.`, request.id, [`offset: received "${rawOffset}"`]));
     }
-    const page = await runs.list(limit, offset);
+    const page = await runs.list(limit, offset, tag);
     return {
       items: page.items.map((run) => withRetentionMetadata(run, options.config.runRetentionMs)),
       limit,
       offset,
+      ...(tag !== undefined && { tag }),
       ...(page.hasMore && { nextOffset: offset + page.items.length }),
     };
   });
@@ -636,6 +654,16 @@ function parseIntegerText(value: string, minimum: number, maximum: number): numb
   return parseBoundedInt(value, minimum, maximum);
 }
 
+// ── Issue #147: request correlation context ────────────────────────────────
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const requestContext = new AsyncLocalStorage<string>();
+
+/** Returns the correlation ID of the request currently being handled, if any. */
+function currentRequestId(): string | undefined {
+  return requestContext.getStore();
+}
+
 // ── Issue #43: structured logging helpers ─────────────────────────────────
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -658,7 +686,7 @@ function structuredLoggerOptions(level: string) {
     timestamp: () => `,"timestamp":"${new Date().toISOString()}"`,
     formatters: { level: (label: string) => ({ level: label }) },
     serializers: {
-      req: (request: { method?: string; url?: string }) => ({ method: request.method, url: request.url?.split("?", 1)[0] }),
+      req: (request: { method?: string; url?: string; id?: string }) => ({ method: request.method, url: request.url?.split("?", 1)[0], requestId: request.id }),
       res: (response: { statusCode?: number }) => ({ statusCode: response.statusCode }),
     },
     redact: { paths: ["req.headers", "headers", "*.secret", "*.secretKey", "*.seed"], remove: true },

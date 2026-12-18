@@ -15,7 +15,7 @@ export interface RunStore {
   get(id: string): RunReport | undefined | Promise<RunReport | undefined>;
   update(id: string, update: Partial<RunReport>): RunReport | Promise<RunReport>;
   /** Issue #41: list retained runs newest first (createdAt desc, id desc). */
-  list(limit: number, offset: number): RunPage | Promise<RunPage>;
+  list(limit: number, offset: number, options?: { tag?: string }): RunPage | Promise<RunPage>;
 }
 
 export interface RunExportRow {
@@ -67,12 +67,15 @@ export class InMemoryRunStore implements RunStore {
     return structuredClone(updated);
   }
 
-  list(limit: number, offset: number): RunPage {
+  list(limit: number, offset: number, options: { tag?: string } = {}): RunPage {
     this.removeExpired();
-    const sorted = [...this.#runs.values()].sort((a, b) => {
-      const byCreated = Date.parse(b.createdAt) - Date.parse(a.createdAt);
-      return byCreated !== 0 ? byCreated : b.id.localeCompare(a.id);
-    });
+    const tag = options.tag;
+    const sorted = [...this.#runs.values()]
+      .filter((run) => tag === undefined || (run.tags ?? []).includes(tag))
+      .sort((a, b) => {
+        const byCreated = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+        return byCreated !== 0 ? byCreated : b.id.localeCompare(a.id);
+      });
     const page = sorted.slice(offset, offset + limit);
     return { items: page.map((run) => structuredClone(run)), hasMore: offset + page.length < sorted.length };
   }
@@ -117,6 +120,7 @@ interface PersistedRunRow extends QueryResultRow {
   summary: RunReport["summary"];
   error: RunReport["error"] | null;
   duration_ms: number | string | null;
+  tags: string[] | null;
   created_at_cursor: string;
 }
 
@@ -134,8 +138,8 @@ export class PostgresRunStore implements RunStore {
       `INSERT INTO runs (
         id, run_id, scenario_id, scenario_version, scenario_schema_version,
         scenario_content_hash, scenario_version_id, network, status, created_at,
-        completed_at, duration_ms, steps, assertions, summary, error
-      ) VALUES ($1, $1, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb)`,
+        completed_at, duration_ms, steps, assertions, summary, error, tags
+      ) VALUES ($1, $1, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb)`,
       runValues(safeRun),
     );
   }
@@ -144,7 +148,7 @@ export class PostgresRunStore implements RunStore {
     const result = await this.database.query<PersistedRunRow>(
       `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
         scenario_content_hash, network, status, version, created_at, completed_at,
-        steps, assertions, summary, error
+        steps, assertions, summary, error, tags
       FROM runs
       WHERE run_id = $1
         AND scenario_id IS NOT NULL
@@ -156,17 +160,19 @@ export class PostgresRunStore implements RunStore {
     return row ? reportFromRow(row) : undefined;
   }
 
-  async list(limit: number, offset: number): Promise<RunPage> {
+  async list(limit: number, offset: number, options: { tag?: string } = {}): Promise<RunPage> {
+    const tag = options.tag;
     const result = await this.database.query<PersistedRunRow>(
       `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
         scenario_content_hash, network, status, version, created_at, completed_at,
-        steps, assertions, summary, error
+        steps, assertions, summary, error, tags
       FROM runs
       WHERE scenario_id IS NOT NULL
         AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($3 * interval '1 millisecond'))
+        AND ($4::text IS NULL OR COALESCE(tags, '[]'::jsonb) @> jsonb_build_array($4::text))
       ORDER BY created_at DESC, run_id DESC
       LIMIT $1 OFFSET $2`,
-      [limit + 1, offset, this.retentionMs],
+      [limit + 1, offset, this.retentionMs, tag ?? null],
     );
     const rows = result.rows.slice(0, limit);
     return { items: rows.map(reportFromRow), hasMore: result.rows.length > limit };
@@ -195,10 +201,11 @@ export class PostgresRunStore implements RunStore {
         assertions = $13::jsonb,
         summary = $14::jsonb,
         error = $15::jsonb,
+        tags = $16::jsonb,
         version = version + 1
       WHERE run_id = $1
         AND version = $2
-        AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($16 * interval '1 millisecond'))`,
+        AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($17 * interval '1 millisecond'))`,
       [id, expectedVersion, ...runValues(updated).slice(1), this.retentionMs],
     );
     if (result.rowCount !== 1) throw new OptimisticConcurrencyError(id);
@@ -214,7 +221,7 @@ export class PostgresRunStore implements RunStore {
       const result = await this.database.query<PersistedRunRow>(
         `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
           scenario_content_hash, network, status, version, created_at, completed_at,
-          duration_ms, steps, assertions, summary, error,
+          duration_ms, steps, assertions, summary, error, tags,
           created_at::text AS created_at_cursor
         FROM runs
         WHERE scenario_id IS NOT NULL
@@ -334,6 +341,7 @@ function runValues(run: RunReport): unknown[] {
     JSON.stringify(run.assertions),
     JSON.stringify(run.summary),
     JSON.stringify(run.error ?? null),
+    JSON.stringify(run.tags ?? []),
   ];
 }
 
@@ -352,6 +360,7 @@ function reportFromRow(row: PersistedRunRow): RunReport {
     assertions: row.assertions,
     summary: row.summary,
     ...(row.error && { error: row.error }),
+    ...(row.tags && row.tags.length > 0 && { tags: row.tags }),
   });
 }
 
@@ -361,6 +370,7 @@ function sanitizeRunReport(run: RunReport): RunReport {
     id: redactAccountMaterial(run.id),
     scenarioId: redactAccountMaterial(run.scenarioId),
     scenarioContentHash: redactAccountMaterial(run.scenarioContentHash),
+    ...(run.tags && run.tags.length > 0 && { tags: run.tags.map(redactAccountMaterial) }),
     steps: run.steps.map((step) => ({
       id: redactAccountMaterial(step.id),
       type: redactAccountMaterial(step.type),

@@ -12,6 +12,15 @@ Thank you for helping make Stellar development easier to test and understand.
 Do not begin work based only on an issue title. Assignment prevents duplicate
 work during time-boxed contribution campaigns.
 
+## Editor setup
+
+The repository includes a root `.editorconfig` file that enforces consistent
+formatting across editors (2-space indentation, LF line endings, UTF-8
+encoding, trailing-whitespace trimming, and a final newline). Enable
+EditorConfig support in your editor — VS Code, WebStorm, Vim, and Emacs all
+have plugins or built-in support — so these settings are applied automatically
+when you open files in the repository.
+
 ## Development workflow
 
 1. Fork the relevant repository.
