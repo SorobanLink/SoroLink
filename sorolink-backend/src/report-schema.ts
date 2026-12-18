@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Ajv } from "ajv";
 import type { RunReport } from "./domain.js";
 import { semverVersion } from "./scenario-schema.js";
@@ -146,4 +147,28 @@ export function validateRunReport(value: unknown): RunReport {
 function isIsoDateTime(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
     && Number.isFinite(Date.parse(value));
+}
+
+const SECRET_KEY_PATTERN = /(secret|seed|mnemonic|private|password|passphrase|signature|signedXdr|auth)/i;
+
+function sanitizeForEtag(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitizeForEtag);
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([key]) => !SECRET_KEY_PATTERN.test(key))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of entries) {
+      if (entry === undefined) continue;
+      result[key] = sanitizeForEtag(entry);
+    }
+    return result;
+  }
+  return value;
+}
+
+export function computeRunReportEtag(report: RunReport): string {
+  const canonical = JSON.stringify(sanitizeForEtag(report));
+  const digest = createHash("sha256").update(canonical).digest("base64url");
+  return `"${digest}"`;
 }

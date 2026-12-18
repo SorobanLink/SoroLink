@@ -912,6 +912,134 @@ describe("SoroLink API", () => {
     });
   });
 
+  // ── Issue #236: SSE run status stream ────────────────────────────────────
+  describe("run status event stream", () => {
+    function parseSse(body: string): Array<{ event: string; data: any }> {
+      return body
+        .split("\n\n")
+        .filter((chunk) => chunk.trim().length > 0)
+        .map((chunk) => {
+          const event = /^event: (.+)$/m.exec(chunk)?.[1] ?? "message";
+          const data = /^data: (.+)$/m.exec(chunk)?.[1] ?? "{}";
+          return { event, data: JSON.parse(data) };
+        });
+    }
+
+    it("streams sanitized status and step evidence and closes on terminal status", async () => {
+      let resolveExecution!: (execution: LedgerExecution) => void;
+      let executionOptions: LedgerExecutionOptions | undefined;
+      const activeLedger: LedgerGateway = {
+        execute: vi.fn((_scenario, options) => {
+          executionOptions = options;
+          return new Promise<LedgerExecution>((resolve) => { resolveExecution = resolve; });
+        }),
+      };
+      const app = createApp({ ledger: activeLedger });
+      const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      const id = started.json().id as string;
+      await vi.waitFor(() => expect(activeLedger.execute).toHaveBeenCalled());
+
+      const streamPromise = app.inject({ method: "GET", url: `/api/v1/runs/${id}/events` });
+      await vi.waitFor(() => expect(executionOptions).toBeDefined());
+      executionOptions?.onStep?.({ id: "send-xlm", type: "payment", status: "passed", message: "Confirmed." });
+      resolveExecution({
+        steps: [{ id: "send-xlm", type: "payment", status: "passed", message: "Confirmed." }],
+        assertions: [],
+      });
+
+      const response = await streamPromise;
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["content-type"]).toContain("text/event-stream");
+      const events = parseSse(response.body);
+      expect(events.length).toBeGreaterThanOrEqual(2);
+      expect(events[events.length - 1]!.event).toBe("run.completed");
+      expect(events[events.length - 1]!.data).toMatchObject({ id, status: "passed" });
+      expect(events.some((entry) => entry.event === "run.step")).toBe(true);
+      expect(response.body).not.toMatch(/S[A-Z2-7]{55}/);
+      expect(response.body).not.toContain("rawUpstream");
+    });
+
+    it("closes the stream when the configured timeout elapses", async () => {
+      vi.useFakeTimers();
+      try {
+        const stalledLedger: LedgerGateway = { execute: vi.fn(() => new Promise<LedgerExecution>(() => undefined)) };
+        const app = createApp({
+          config: { ...config, runTimeoutMs: 60_000, sseTimeoutMs: 50 },
+          ledger: stalledLedger,
+        });
+        const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+        const id = started.json().id as string;
+        await vi.waitFor(() => expect(stalledLedger.execute).toHaveBeenCalled());
+
+        const streamPromise = app.inject({ method: "GET", url: `/api/v1/runs/${id}/events` });
+        await vi.advanceTimersByTimeAsync(60);
+        const response = await streamPromise;
+        expect(response.statusCode).toBe(200);
+        expect(response.body).toContain("event: stream.timeout");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("closes the stream when the client disconnects", async () => {
+      const stalledLedger: LedgerGateway = { execute: vi.fn(() => new Promise<LedgerExecution>(() => undefined)) };
+      const app = createApp({ config: { ...config, runTimeoutMs: 60_000 }, ledger: stalledLedger });
+      const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      const id = started.json().id as string;
+      await vi.waitFor(() => expect(stalledLedger.execute).toHaveBeenCalled());
+
+      const controller = new AbortController();
+      const streamPromise = app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${id}/events`,
+        signal: controller.signal,
+      });
+      controller.abort();
+      await expect(streamPromise).rejects.toThrow();
+    });
+
+    it("documents the event stream in the OpenAPI document", async () => {
+      const response = await createApp().inject({ method: "GET", url: "/openapi.json" });
+      expect(response.statusCode).toBe(200);
+      const doc = response.json();
+      expect(doc.paths["/api/v1/runs/{runId}/events"]?.get).toBeDefined();
+    });
+  });
+
+  // ── Issue #234: persistent idempotency records ───────────────────────────
+  describe("idempotency with persistence", () => {
+    it("deduplicates retries in memory when persistence is disabled", async () => {
+      const app = createApp();
+      const payload = { scenarioId: "xlm-payment", inputs: {} };
+      const headers = { "idempotency-key": "idem-disabled-1" };
+      const first = await app.inject({ method: "POST", url: "/api/v1/runs", headers, payload });
+      expect(first.statusCode).toBe(202);
+      const second = await app.inject({ method: "POST", url: "/api/v1/runs", headers, payload });
+      expect(second.statusCode).toBe(202);
+      expect(second.json().id).toBe(first.json().id);
+    });
+
+    it("rejects a conflicting request fingerprint with the existing conflict contract", async () => {
+      const app = createApp();
+      const headers = { "idempotency-key": "idem-conflict-1" };
+      const first = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        headers,
+        payload: { scenarioId: "xlm-payment", inputs: {} },
+      });
+      expect(first.statusCode).toBe(202);
+      const conflict = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        headers,
+        payload: { scenarioId: "xlm-payment", inputs: { amount: "999" } },
+      });
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json().error.code).toBe("IDEMPOTENCY_CONFLICT");
+    });
+  });
+
   // ── Issue #40: run cancellation endpoint ─────────────────────────────────
   describe("run cancellation", () => {
     it("transitions an active run to cancelled and returns 200 with the final report", async () => {

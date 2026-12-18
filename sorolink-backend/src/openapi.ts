@@ -220,6 +220,40 @@ export function openApiDocument() {
           },
         },
       },
+      "/api/v1/runs/{runId}/events": {
+        get: {
+          operationId: "streamRunEvents",
+          summary: "Stream run status updates over server-sent events",
+          description: [
+            "Opt-in server-sent events (SSE) stream for a single run (issue #236).",
+            "Responds with `Content-Type: text/event-stream` and `Cache-Control: no-cache`.",
+            "Each event carries only sanitized run status and step evidence; generated keys and raw upstream responses are never included.",
+            "Event names and payloads:",
+            "`run` — a sanitized run status snapshot (`{ runId, status, steps, updatedAt }`), sent immediately on connect and whenever the run status or step evidence changes.",
+            "`done` — sent once when the run reaches a terminal status (`passed`, `failed`, or `cancelled`), carrying the same sanitized snapshot shape as `run`.",
+            "`timeout` — sent when the configured stream timeout elapses before the run reaches a terminal status.",
+            "The stream is closed after a terminal status (`done`), on client disconnect, or when the configured timeout elapses.",
+            "Returns 404 when the run does not exist.",
+          ].join(" "),
+          parameters: [{ name: "runId", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+          responses: {
+            "200": {
+              description: "Server-sent event stream of sanitized run status updates.",
+              content: {
+                "text/event-stream": {
+                  schema: { type: "string" },
+                  description: "SSE frames with event names `run`, `done`, and `timeout`. Payloads contain only sanitized run status and step evidence.",
+                },
+              },
+              headers: {
+                "Cache-Control": { schema: { type: "string" }, description: "no-cache — the stream must not be cached." },
+                "Connection": { schema: { type: "string" }, description: "keep-alive while the stream is open." },
+              },
+            },
+            "404": { description: "Not found", ...apiErrorContent },
+          },
+        },
+      },
     },
     components: {
       schemas: {

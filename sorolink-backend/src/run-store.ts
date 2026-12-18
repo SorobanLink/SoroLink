@@ -140,6 +140,36 @@ export class PostgresRunStore implements RunStore {
     );
   }
 
+  /**
+   * Issue #234: persist a run together with its idempotency record in a single
+   * transaction so a retry after a restart or on another replica can be
+   * deduplicated from durable state. The idempotency insert runs inside the
+   * same transaction as the run insert; if it fails (e.g. a unique-key
+   * conflict) the run insert is rolled back and the error propagates with its
+   * existing contract.
+   */
+  async createWithIdempotency(
+    run: RunReport,
+    record: { key: string; requestFingerprint: string },
+  ): Promise<void> {
+    const safeRun = sanitizeRunReport(run);
+    await this.database.transaction(async (client) => {
+      await client.query(
+        `INSERT INTO runs (
+          id, run_id, scenario_id, scenario_version, scenario_schema_version,
+          scenario_content_hash, scenario_version_id, network, status, created_at,
+          completed_at, duration_ms, steps, assertions, summary, error
+        ) VALUES ($1, $1, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb)`,
+        runValues(safeRun),
+      );
+      await client.query(
+        `INSERT INTO idempotency_records (idempotency_key, request_fingerprint, run_id)
+         VALUES ($1, $2, $3)`,
+        [record.key, record.requestFingerprint, safeRun.id],
+      );
+    });
+  }
+
   async get(id: string): Promise<RunReport | undefined> {
     const result = await this.database.query<PersistedRunRow>(
       `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,

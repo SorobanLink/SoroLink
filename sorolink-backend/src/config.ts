@@ -17,6 +17,13 @@ export interface AppConfig {
   maxConcurrentFriendbotRequests: number;
   maxStoredRuns: number;
   runRetentionMs: number;
+  /**
+   * Issue #235: how long persisted idempotency records (durable retry keys)
+   * are retained before they may be pruned. Default 24 h (86_400_000 ms).
+   * Records older than this no longer deduplicate requests; run reports are
+   * unaffected by this setting.
+   */
+  idempotencyRetentionMs: number;
   rateLimitMax: number;
   runRateLimitMax: number;
   rateLimitWindowMs: number;
@@ -80,6 +87,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxConcurrentFriendbotRequests: integerEnv(env, "MAX_CONCURRENT_FRIENDBOT_REQUESTS", 5, 1, 50),
     maxStoredRuns: integerEnv(env, "MAX_STORED_RUNS", 500, 10, 10_000),
     runRetentionMs: integerEnv(env, "RUN_RETENTION_MS", 3_600_000, 60_000, 86_400_000),
+    idempotencyRetentionMs: integerEnv(env, "IDEMPOTENCY_RETENTION_MS", 86_400_000, 60_000, 2_592_000_000),
     rateLimitMax: integerEnv(env, "RATE_LIMIT_MAX", 120, 1, 10_000),
     runRateLimitMax: integerEnv(env, "RUN_RATE_LIMIT_MAX", 10, 1, 1_000),
     rateLimitWindowMs: integerEnv(env, "RATE_LIMIT_WINDOW_MS", 60_000, 1_000, 3_600_000),
