@@ -21,6 +21,37 @@ work during time-boxed contribution campaigns.
 5. Run the repository's documented check command.
 6. Open a pull request that closes the assigned issue.
 
+## Commit messages and PR titles
+
+Pull request titles must follow
+[Conventional Commits](https://www.conventionalcommits.org/). CI checks the
+title, and also the commit message when a pull request has a single commit,
+because GitHub can use either one as the squash-merge commit message.
+
+```text
+<type>(<optional scope>): <description>
+```
+
+| Type | Use for |
+| --- | --- |
+| `feat` | A new user-visible capability |
+| `fix` | A bug fix |
+| `docs` | Documentation only |
+| `test` | Adding or correcting tests only |
+| `refactor` | Code changes that do not alter behavior |
+| `chore` | Maintenance, including CI, build, and dependency changes |
+
+Examples:
+
+- `feat(cli): add JUnit report output`
+- `fix(backend): reject expired idempotency keys`
+- `chore(ci): cache node_modules between jobs`
+
+Write the type in lowercase, do not end the description with a period, and keep
+the whole line within 120 characters. Mark a breaking change with `!` before the
+colon, for example `feat(backend)!: remove the v0 report format`. The rules are
+in [`.commitlintrc.json`](../.commitlintrc.json).
+
 ## Pull requests
 
 - Keep one issue per pull request unless a maintainer approves otherwise.
@@ -72,6 +103,8 @@ After addressing all review feedback:
 - Secret keys must never appear in API responses, reports, logs, snapshots, or
   committed fixtures.
 - New dependencies require a clear need and must pass the repository audit.
+- Dependency licenses must comply with the
+  [license policy](../sorolink-docs/LICENSE_COMPLIANCE.md), which CI enforces.
 - Accessibility and reduced-motion behavior are required for frontend changes.
 
 ## Scenario versioning

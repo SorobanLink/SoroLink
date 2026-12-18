@@ -357,7 +357,71 @@ Replace credential placeholders with local or provider-managed credentials and
 never commit them. See [`sorolink-backend/.env.example`](sorolink-backend/.env.example)
 and the [persistence guide](sorolink-docs/PERSISTENCE.md) for setup details.
 
-## Development and testing
+## Development
+
+### Docker Compose
+
+With Docker and Docker Compose v2 installed, start the backend, frontend, and
+PostgreSQL from the repository root. No local Node.js or `.env` file is needed:
+
+```bash
+docker-compose up
+```
+
+If your installation has no `docker-compose` command, use `docker compose`.
+
+| Service | Address | Notes |
+| --- | --- | --- |
+| Frontend | [localhost:3000](http://localhost:3000) | Reaches the backend at `http://backend:3001` on the Compose network |
+| Backend | [localhost:3001](http://localhost:3001/health) | Runs with `PERSISTENCE_MODE=published` |
+| PostgreSQL | `postgres:5432` on the Compose network | Not published to the host |
+
+A one-shot `migrate` service applies migrations and loads the bundled scenarios
+before the backend starts. Changes in either `src` directory reload
+automatically. After changing dependencies or other configuration files, rebuild
+with `docker-compose up --build`. After adding a migration or editing a bundled
+scenario, run `docker-compose up` again to apply it.
+
+Stop the stack and delete its database:
+
+```bash
+docker-compose down -v
+```
+
+Omit `-v` to keep the database. The credentials in `docker-compose.yml` are for
+local development only.
+
+#### Local overrides
+
+Compose automatically merges `docker-compose.override.yml` into
+`docker-compose.yml`. Use it for personal settings instead of editing the shared
+file; Git ignores it. For example, to store run reports in PostgreSQL and open
+the database to tools on your machine:
+
+```yaml
+# docker-compose.override.yml
+services:
+  backend:
+    environment:
+      RUN_PERSISTENCE_ENABLED: "true"
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+```
+
+Compose adds `ports` entries to the existing list. To replace a port that is
+already in use, add the `!override` tag (Compose 2.24.4 or newer):
+
+```yaml
+services:
+  frontend:
+    ports: !override
+      - "127.0.0.1:3100:3000"
+```
+
+Run `docker-compose config` to see the merged result.
+
+### Checks
 
 Run the same deterministic checks used by CI:
 
