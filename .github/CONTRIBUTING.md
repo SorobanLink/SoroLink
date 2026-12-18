@@ -74,6 +74,14 @@ After addressing all review feedback:
 - New dependencies require a clear need and must pass the repository audit.
 - Accessibility and reduced-motion behavior are required for frontend changes.
 
+## Scenario authoring security
+
+Before writing or editing a scenario definition, read the
+[security best practices guide for scenario authors](../sorolink-docs/security-best-practices.md).
+It lists prohibited scenario content (secret seeds, Mainnet URLs, real-looking
+account IDs, arbitrary command strings), explains the safe alternative for
+each, and describes how schema enforcement catches violations.
+
 ## Scenario versioning
 
 Every scenario definition carries a semantic `version` string

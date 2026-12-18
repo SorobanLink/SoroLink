@@ -376,6 +376,12 @@ schema, and generated API types import the updated domain types directly.
 - YAML duplicate keys and aliases are rejected.
 - Stellar secret seeds, URLs, script fields, transaction envelopes, and raw XDR
   are rejected. Generated secret keys exist only in runner memory during a run.
+- Prohibited scenario content (secret seeds, Mainnet URLs, real-looking account
+  IDs, and arbitrary command strings) is rejected by schema enforcement before
+  any Testnet access. See the
+  [security best practices guide](./SECURITY_BEST_PRACTICES.md) for the full
+  list of prohibited content, the rationale for each rule, and the safe
+  alternative to use instead.
 
 ## Loading and running
 
@@ -391,4 +397,5 @@ The OpenAPI 3.1 contract and embedded Scenario v1 JSON Schema are available at
 
 ## See also
 
+- [Security best practices for scenario authors](./SECURITY_BEST_PRACTICES.md) — prohibited scenario content, why each pattern is unsafe, the safe alternative, and how schema enforcement catches violations.
 - [Issued asset payment lifecycle](./LIFECYCLE_ISSUED_ASSET_PAYMENT.md) — step-by-step walkthrough of the issuer → trustline → payment → assertion flow, with an account-relationship diagram and a sample run report.

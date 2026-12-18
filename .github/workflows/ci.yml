@@ -97,3 +97,32 @@ jobs:
         working-directory: sorolink-cli
         run: npm run build
 
+  contracts:
+    name: Contracts checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sorolink-contracts
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sorolink-contracts/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sorolink-contracts/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Build hello-world contract (wasm release)
+        working-directory: sorolink-contracts/contracts/hello-world
+        run: cargo build --target wasm32-unknown-unknown --release
+      - name: Test contracts
+        run: cargo test
+
