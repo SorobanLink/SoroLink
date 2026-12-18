@@ -220,6 +220,143 @@ const postgresAvailable = process.platform !== "win32" || existsSync("C:/Windows
     expect((await store.get(run.id))?.status).toBe("running");
   });
 
+  it("surfaces a conflict between two competing finalization updates and keeps the newest evidence readable", async () => {
+    const run = report();
+    await store.create(run);
+
+    // Two independent store instances observe the same starting version.
+    const writerA = new PostgresRunStore(database, 60_000);
+    const writerB = new PostgresRunStore(database, 60_000);
+    await writerA.get(run.id);
+    await writerB.get(run.id);
+
+    const completedAt = new Date().toISOString();
+    const first = await writerA.update(run.id, {
+      status: "passed",
+      completedAt,
+      steps: [{ id: "pay", type: "payment", status: "passed", message: "First writer confirmed." }],
+      summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 0, totalDurationMs: 0 },
+    });
+    expect(first.status).toBe("passed");
+
+    // The second writer still holds the stale version and must be rejected.
+    await expect(writerB.update(run.id, {
+      status: "failed",
+      completedAt,
+      steps: [{ id: "pay", type: "payment", status: "failed", message: "Stale writer." }],
+      summary: { stepsPassed: 0, stepsFailed: 1, assertionsPassed: 0, assertionsFailed: 0, totalDurationMs: 0 },
+    })).rejects.toThrow(/was modified by another writer/);
+
+    // The newest persisted evidence survives and remains readable through a fresh store.
+    const reloaded = await new PostgresRunStore(database, 60_000).get(run.id);
+    expect(reloaded).toMatchObject({ id: run.id, status: "passed", completedAt });
+    expect(reloaded?.steps).toEqual([
+      { id: "pay", type: "payment", status: "passed", message: "First writer confirmed." },
+    ]);
+    expect(reloaded?.summary).toEqual({
+      stepsPassed: 1, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 0, totalDurationMs: 0,
+    });
+  });
+
+  it("round-trips representative reports with optional fields and error details through JSONB", async () => {
+    const run = report({
+      status: "failed",
+      completedAt: new Date().toISOString(),
+      error: { code: "RUN_FAILED", message: "Step pay failed: insufficient balance", details: { stepId: "pay", balance: "0" } },
+      steps: [
+        {
+          id: "pay",
+          type: "payment",
+          status: "failed",
+          message: "Insufficient balance.",
+          error: { code: "PAYMENT_FAILED", message: "Insufficient balance", details: { required: "100", available: "0" } },
+          feeCharged: "100",
+          startedAt: "2026-11-20T10:00:00.000Z",
+          completedAt: "2026-11-20T10:00:01.234Z",
+          durationMs: 1_234,
+        },
+        { id: "verify", type: "assertion", status: "skipped", message: "Skipped after failure." },
+      ],
+      assertions: [
+        { type: "accountExists", status: "failed", expected: true, actual: false, message: "Account missing." },
+        { type: "balanceAtLeast", status: "skipped", expected: "100", actual: "0", message: "Skipped." },
+      ],
+      summary: { stepsPassed: 0, stepsFailed: 1, assertionsPassed: 0, assertionsFailed: 1, totalDurationMs: 1_234 },
+    });
+    await store.create(run);
+
+    const reloaded = await new PostgresRunStore(database, 60_000).get(run.id);
+    expect(reloaded).toEqual(run);
+  });
+
+  it("round-trips legacy report shapes that omit newer optional fields", async () => {
+    const legacy = {
+      id: randomUUID(),
+      scenarioId: "legacy-scenario",
+      scenarioVersion: "0.9.0",
+      scenarioSchemaVersion: 1,
+      scenarioContentHash: "sha256:legacy",
+      network: "testnet",
+      status: "passed",
+      createdAt: new Date().toISOString(),
+      steps: [{ id: "pay", type: "payment", status: "passed", message: "Confirmed." }],
+      assertions: [],
+      summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 0, totalDurationMs: 0 },
+    } as unknown as RunReport;
+    await store.create(legacy);
+
+    const reloaded = await new PostgresRunStore(database, 60_000).get(legacy.id);
+    expect(reloaded).toMatchObject({
+      id: legacy.id,
+      scenarioId: "legacy-scenario",
+      scenarioVersion: "0.9.0",
+      status: "passed",
+      steps: [{ id: "pay", type: "payment", status: "passed", message: "Confirmed." }],
+    });
+    expect(reloaded?.completedAt).toBeUndefined();
+    expect(reloaded?.error).toBeUndefined();
+  });
+
+  it("never persists secret seeds, private keys, or signed envelopes in JSONB rows", async () => {
+    const seed = `S${"C".repeat(55)}`;
+    const privateKey = `S${"D".repeat(55)}`;
+    const signedEnvelope = "AAAAAgAAAABzZW5kZXIAAAAAAAAAAQAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const run = report({
+      status: "failed",
+      completedAt: new Date().toISOString(),
+      error: {
+        code: "RUN_FAILED",
+        message: `seed=${seed} key=${privateKey}`,
+        details: { signedEnvelope, secretSeed: seed, privateKey },
+      },
+      steps: [Object.assign(
+        { id: "pay", type: "payment", status: "failed" as const, message: `envelope=${signedEnvelope}` },
+        { secretSeed: seed, privateKey, signedEnvelope },
+      )],
+      assertions: [{
+        type: "accountExists",
+        status: "failed",
+        expected: true,
+        actual: { secretSeed: seed, privateKey, signedEnvelope },
+        message: `reported ${privateKey}`,
+      }],
+    });
+    await store.create(run);
+
+    const stored = await database.query<{ steps: string; assertions: string; error: string | null }>(
+      "SELECT steps::text, assertions::text, error::text FROM runs WHERE run_id = $1",
+      [run.id],
+    );
+    const serialized = `${stored.rows[0]?.steps}${stored.rows[0]?.assertions}${stored.rows[0]?.error ?? ""}`;
+    expect(serialized).not.toContain(seed);
+    expect(serialized).not.toContain(privateKey);
+    expect(serialized).not.toContain(signedEnvelope);
+
+    const reloaded = await new PostgresRunStore(database, 60_000).get(run.id);
+    expect(reloaded?.steps[0]?.message).toContain("[REDACTED]");
+    expect(reloaded?.error?.message).toContain("[REDACTED]");
+  });
+
   it("pruneExpired deletes expired terminal runs through the audited cleanup path", async () => {
     const expired = report({ status: "passed", completedAt: new Date(0).toISOString() });
     const active = report({ status: "running" });

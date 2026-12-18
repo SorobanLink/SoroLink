@@ -12,6 +12,64 @@ export interface ScenarioVersionSummary {
 }
 
 /**
+ * Issue #254: lightweight catalogue fingerprint metadata. Contains no
+ * scenario definitions — only a deterministic fingerprint derived from the
+ * canonicalized published catalogue plus version metadata.
+ */
+export interface CatalogueFingerprint {
+  fingerprint: string;
+  catalogueVersion: string;
+  scenarioCount: number;
+  generatedAt: string;
+}
+
+export interface CatalogueFingerprintEntry {
+  id: string;
+  version: string;
+  contentHash: string;
+}
+
+/**
+ * Issue #254: compute a deterministic fingerprint for a set of catalogue
+ * entries. Entries are sorted by scenario id (then version) before
+ * canonicalization so the result is independent of input ordering, and the
+ * same canonicalJson/contentHash primitives used for scenario ETags and
+ * content hashes are reused so any definition change alters the result.
+ */
+export function computeCatalogueFingerprint(
+  entries: readonly CatalogueFingerprintEntry[],
+  generatedAt: string = new Date().toISOString(),
+): CatalogueFingerprint {
+  const sorted = [...entries].sort((a, b) => {
+    if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+    if (a.version !== b.version) return a.version < b.version ? -1 : 1;
+    return a.contentHash < b.contentHash ? -1 : a.contentHash > b.contentHash ? 1 : 0;
+  });
+  const canonical = canonicalJson(sorted.map((entry) => ({ id: entry.id, version: entry.version, contentHash: entry.contentHash })));
+  const fingerprint = contentHash(canonical as unknown as ScenarioDefinition);
+  return {
+    fingerprint,
+    catalogueVersion: fingerprint,
+    scenarioCount: sorted.length,
+    generatedAt,
+  };
+}
+
+/**
+ * Issue #254: build the fingerprint for a registry of bundled fixtures
+ * (used when the service runs in bundled mode without a database).
+ */
+export function fingerprintRegistry(registry: ScenarioRegistry, generatedAt?: string): CatalogueFingerprint {
+  const entries: CatalogueFingerprintEntry[] = registry.list().map((summary) => ({
+    id: summary.id,
+    version: summary.version,
+    contentHash: summary.contentHash,
+  }));
+  return computeCatalogueFingerprint(entries, generatedAt);
+}
+=======
+
+/**
  * Issue #81: thrown by hydrate() when a persisted scenario_versions row
  * fails re-verification (schema validation or a recomputed content hash /
  * version mismatch) before being exposed for execution. The message is
@@ -146,6 +204,27 @@ export class PublishedScenarioRepository {
     if (!scenario) return undefined;
     const { contentHash: _contentHash, ...definition } = scenario;
     return format === "json" ? `${JSON.stringify(definition, null, 2)}\n` : stringifyYaml(definition, { sortMapEntries: true });
+  }
+
+  /**
+   * Issue #254: deterministic fingerprint of the active published catalogue.
+   * Returns only fingerprint and version metadata — never definitions.
+   */
+  async fingerprint(generatedAt?: string): Promise<CatalogueFingerprint> {
+    const result = await this.database.query<VersionRow & { public_slug: string }>(`SELECT
+      s.public_slug, sv.version_number, sv.content_hash, sv.definition, sv.schema_version, sv.created_at
+      FROM scenarios s JOIN LATERAL (
+        SELECT version_number, content_hash, definition, schema_version, created_at
+        FROM scenario_versions WHERE scenario_id = s.id ORDER BY version_number DESC LIMIT 1
+      ) sv ON true
+      WHERE s.visibility = 'published' AND s.status = 'active'
+      ORDER BY s.public_slug`);
+    const entries: CatalogueFingerprintEntry[] = result.rows.map((row) => ({
+      id: row.public_slug,
+      version: semanticVersionOf(row.definition),
+      contentHash: row.content_hash,
+    }));
+    return computeCatalogueFingerprint(entries, generatedAt);
   }
 }
 
