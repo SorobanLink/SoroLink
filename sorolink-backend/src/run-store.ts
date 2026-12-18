@@ -8,6 +8,24 @@ import type { Database } from "./database.js";
 export interface RunPage {
   items: RunReport[];
   hasMore: boolean;
+  /** Issue #233: opaque cursor for the next page, present only when `hasMore` is true. */
+  nextCursor?: string;
+}
+
+/** Issues #230-#232: optional filters applied before pagination. */
+export interface RunListFilter {
+  status?: RunReport["status"];
+  scenarioId?: string;
+  /** Inclusive lower bound on `createdAt` (ISO-8601 UTC). */
+  createdFrom?: string;
+  /** Exclusive upper bound on `createdAt` (ISO-8601 UTC). */
+  createdTo?: string;
+}
+
+export interface RunListOptions {
+  filter?: RunListFilter;
+  /** Issue #233: opaque cursor returned by a previous page. */
+  cursor?: string;
 }
 
 export interface RunStore {
@@ -15,7 +33,44 @@ export interface RunStore {
   get(id: string): RunReport | undefined | Promise<RunReport | undefined>;
   update(id: string, update: Partial<RunReport>): RunReport | Promise<RunReport>;
   /** Issue #41: list retained runs newest first (createdAt desc, id desc). */
-  list(limit: number, offset: number): RunPage | Promise<RunPage>;
+  list(limit: number, offset: number, options?: RunListOptions): RunPage | Promise<RunPage>;
+}
+
+/** Issue #233: opaque cursor encoding the last seen (createdAt, id) position. */
+export interface RunCursor {
+  createdAt: string;
+  id: string;
+}
+
+export function encodeRunCursor(cursor: RunCursor): string {
+  return Buffer.from(JSON.stringify({ c: cursor.createdAt, i: cursor.id }), "utf8").toString("base64url");
+}
+
+export function decodeRunCursor(value: string): RunCursor | undefined {
+  try {
+    const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as { c?: unknown; i?: unknown };
+    if (typeof parsed.c !== "string" || typeof parsed.i !== "string") return undefined;
+    if (!Number.isFinite(Date.parse(parsed.c))) return undefined;
+    return { createdAt: parsed.c, id: parsed.i };
+  } catch {
+    return undefined;
+  }
+}
+
+function matchesFilter(run: RunReport, filter: RunListFilter | undefined): boolean {
+  if (!filter) return true;
+  if (filter.status && run.status !== filter.status) return false;
+  if (filter.scenarioId && run.scenarioId !== filter.scenarioId) return false;
+  const created = Date.parse(run.createdAt);
+  if (filter.createdFrom && !(created >= Date.parse(filter.createdFrom))) return false;
+  if (filter.createdTo && !(created < Date.parse(filter.createdTo))) return false;
+  return true;
+}
+
+function isAfterCursor(run: RunReport, cursor: RunCursor): boolean {
+  const byCreated = Date.parse(run.createdAt) - Date.parse(cursor.createdAt);
+  if (byCreated !== 0) return byCreated < 0;
+  return run.id.localeCompare(cursor.id) < 0;
 }
 
 export interface RunExportRow {
@@ -67,14 +122,25 @@ export class InMemoryRunStore implements RunStore {
     return structuredClone(updated);
   }
 
-  list(limit: number, offset: number): RunPage {
+  list(limit: number, offset: number, options: RunListOptions = {}): RunPage {
     this.removeExpired();
-    const sorted = [...this.#runs.values()].sort((a, b) => {
-      const byCreated = Date.parse(b.createdAt) - Date.parse(a.createdAt);
-      return byCreated !== 0 ? byCreated : b.id.localeCompare(a.id);
-    });
-    const page = sorted.slice(offset, offset + limit);
-    return { items: page.map((run) => structuredClone(run)), hasMore: offset + page.length < sorted.length };
+    const cursor = options.cursor ? decodeRunCursor(options.cursor) : undefined;
+    const sorted = [...this.#runs.values()]
+      .filter((run) => matchesFilter(run, options.filter))
+      .filter((run) => !cursor || isAfterCursor(run, cursor))
+      .sort((a, b) => {
+        const byCreated = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+        return byCreated !== 0 ? byCreated : b.id.localeCompare(a.id);
+      });
+    const start = cursor ? 0 : offset;
+    const page = sorted.slice(start, start + limit);
+    const hasMore = start + page.length < sorted.length;
+    const last = page[page.length - 1];
+    return {
+      items: page.map((run) => structuredClone(run)),
+      hasMore,
+      ...(hasMore && last && { nextCursor: encodeRunCursor({ createdAt: last.createdAt, id: last.id }) }),
+    };
   }
 
   private removeExpired(): void {
@@ -156,20 +222,55 @@ export class PostgresRunStore implements RunStore {
     return row ? reportFromRow(row) : undefined;
   }
 
-  async list(limit: number, offset: number): Promise<RunPage> {
+  async list(limit: number, offset: number, options: RunListOptions = {}): Promise<RunPage> {
+    const filter = options.filter;
+    const cursor = options.cursor ? decodeRunCursor(options.cursor) : undefined;
+    const params: unknown[] = [limit + 1, cursor ? 0 : offset, this.retentionMs];
+    const conditions = [
+      "scenario_id IS NOT NULL",
+      "(completed_at IS NULL OR completed_at > clock_timestamp() - ($3 * interval '1 millisecond'))",
+    ];
+    if (filter?.status) {
+      params.push(filter.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (filter?.scenarioId) {
+      params.push(filter.scenarioId);
+      conditions.push(`scenario_id = $${params.length}`);
+    }
+    if (filter?.createdFrom) {
+      params.push(filter.createdFrom);
+      conditions.push(`created_at >= $${params.length}::timestamptz`);
+    }
+    if (filter?.createdTo) {
+      params.push(filter.createdTo);
+      conditions.push(`created_at < $${params.length}::timestamptz`);
+    }
+    if (cursor) {
+      params.push(cursor.createdAt);
+      const createdParam = params.length;
+      params.push(cursor.id);
+      const idParam = params.length;
+      conditions.push(`(created_at, run_id) < ($${createdParam}::timestamptz, $${idParam}::uuid)`);
+    }
     const result = await this.database.query<PersistedRunRow>(
       `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
         scenario_content_hash, network, status, version, created_at, completed_at,
         steps, assertions, summary, error
       FROM runs
-      WHERE scenario_id IS NOT NULL
-        AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($3 * interval '1 millisecond'))
+      WHERE ${conditions.join("\n        AND ")}
       ORDER BY created_at DESC, run_id DESC
       LIMIT $1 OFFSET $2`,
-      [limit + 1, offset, this.retentionMs],
+      params,
     );
     const rows = result.rows.slice(0, limit);
-    return { items: rows.map(reportFromRow), hasMore: result.rows.length > limit };
+    const hasMore = result.rows.length > limit;
+    const last = rows[rows.length - 1];
+    return {
+      items: rows.map(reportFromRow),
+      hasMore,
+      ...(hasMore && last && { nextCursor: encodeRunCursor({ createdAt: new Date(last.created_at).toISOString(), id: last.run_id }) }),
+    };
   }
 
   async update(id: string, update: Partial<RunReport>): Promise<RunReport> {
