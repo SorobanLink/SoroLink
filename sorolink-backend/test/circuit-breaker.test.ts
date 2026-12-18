@@ -116,6 +116,107 @@ describe("CircuitBreaker", () => {
     expect(breaker.state).toBe("closed");
   });
 
+  describe("half-open probe isolation (issue #246)", () => {
+    function deferred() {
+      let resolve!: (value: string) => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<string>((onResolve, onReject) => { resolve = onResolve; reject = onReject; });
+      return { promise, resolve, reject };
+    }
+
+    async function halfOpenBreaker() {
+      const clock = manualClock();
+      const breaker = new CircuitBreaker("Horizon", { now: clock.now, probeTimeoutMs: 10_000 });
+      await failTimes(breaker, 5);
+      clock.advance(30_000);
+      return { breaker, clock };
+    }
+
+    it("rejects every concurrent caller until the probe succeeds", async () => {
+      const { breaker } = await halfOpenBreaker();
+      const pending = deferred();
+      const probe = breaker.execute(() => pending.promise);
+      const operation = vi.fn(ok);
+
+      const callers = await Promise.allSettled([1, 2, 3].map(() => breaker.execute(operation)));
+
+      expect(callers.every((caller) => caller.status === "rejected" && caller.reason instanceof CircuitOpenError)).toBe(true);
+      expect(operation).not.toHaveBeenCalled();
+      pending.resolve("ok");
+      await expect(probe).resolves.toBe("ok");
+      await expect(breaker.execute(operation)).resolves.toBe("ok");
+    });
+
+    it("waits for another cooldown after the probe fails", async () => {
+      const { breaker, clock } = await halfOpenBreaker();
+      const pending = deferred();
+      const probe = breaker.execute(() => pending.promise);
+
+      pending.reject(new Error("Horizon down"));
+      await expect(probe).rejects.toThrow("Horizon down");
+
+      expect(breaker.state).toBe("open");
+      clock.advance(29_999);
+      await expect(breaker.execute(ok)).rejects.toBeInstanceOf(CircuitOpenError);
+      clock.advance(1);
+      await expect(breaker.execute(ok)).resolves.toBe("ok");
+    });
+
+    it("re-opens when the probe times out and ignores its late result", async () => {
+      const { breaker, clock } = await halfOpenBreaker();
+      const stalled = deferred();
+      const stalledProbe = breaker.execute(() => stalled.promise);
+
+      clock.advance(9_999);
+      expect(breaker.state).toBe("half_open");
+      clock.advance(1);
+      expect(breaker.state).toBe("open");
+      clock.advance(30_000);
+      const next = deferred();
+      const nextProbe = breaker.execute(() => next.promise);
+
+      stalled.resolve("late");
+      await expect(stalledProbe).resolves.toBe("late");
+      expect(breaker.state).toBe("half_open");
+      await expect(breaker.execute(ok)).rejects.toBeInstanceOf(CircuitOpenError);
+
+      next.resolve("ok");
+      await nextProbe;
+      expect(breaker.state).toBe("closed");
+    });
+
+    it.each(["success", "failure"] as const)("ignores a late %s from a call admitted before the circuit opened", async (outcome) => {
+      const clock = manualClock();
+      const breaker = new CircuitBreaker("Horizon", { now: clock.now });
+      const early = deferred();
+      const earlyCall = breaker.execute(() => early.promise).catch(() => "failed");
+      await failTimes(breaker, 5);
+      clock.advance(30_000);
+      const pending = deferred();
+      const probe = breaker.execute(() => pending.promise);
+
+      if (outcome === "success") early.resolve("late");
+      else early.reject(new Error("late"));
+      await earlyCall;
+
+      expect(breaker.state).toBe("half_open");
+      await expect(breaker.execute(ok)).rejects.toBeInstanceOf(CircuitOpenError);
+      pending.resolve("ok");
+      await probe;
+      expect(breaker.state).toBe("closed");
+    });
+
+    it("frees the probe slot without changing state when the probe is inconclusive", async () => {
+      const { breaker } = await halfOpenBreaker();
+
+      await expect(breaker.execute(fail, () => true, () => true)).rejects.toThrow("Horizon down");
+
+      expect(breaker.state).toBe("half_open");
+      await expect(breaker.execute(ok)).resolves.toBe("ok");
+      expect(breaker.state).toBe("closed");
+    });
+  });
+
   it("does not count errors the classifier treats as healthy responses", async () => {
     const breaker = new CircuitBreaker("Horizon", { now: manualClock().now });
 

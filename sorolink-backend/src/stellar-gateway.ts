@@ -44,7 +44,12 @@ export interface StellarGatewayOptions {
   clock?: Clock;
   /** Circuit breaker shared by every Horizon call; fast-fails with CIRCUIT_OPEN while open. */
   horizonCircuitBreaker?: CircuitBreaker;
+  /** Issue #245: abortable timeout for each Horizon or Friendbot request. */
+  requestTimeoutMs?: number;
 }
+
+/** Issue #245: default timeout for each Horizon or Friendbot request. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
 /** Issue #83: a clock abstraction so timing tests can avoid real delays. */
 export interface Clock {
@@ -73,6 +78,12 @@ export interface HorizonRetryConfig {
    * nominal 1 s / 2 s / 4 s schedule.
    */
   jitterRatio?: number;
+  /**
+   * Issue #242: upper bound on the time from the first attempt to the end of the
+   * last retry. A wait that would reach it, including one requested by
+   * `Retry-After`, ends the retries instead of being shortened.
+   */
+  maxElapsedMs?: number;
   random?: () => number;
 }
 
@@ -89,6 +100,7 @@ export const DEFAULT_HORIZON_RETRY_CONFIG = {
   maxDelayMs: 4_000,
   factor: 2,
   jitterRatio: 0.2,
+  maxElapsedMs: 30_000,
 } as const;
 
 export function calculateRetryDelay(
@@ -121,6 +133,21 @@ export function calculateHorizonRetryDelay(retry: number, config: HorizonRetryCo
   const nominal = Math.min(maxDelayMs, baseDelayMs * Math.pow(factor, Math.max(0, retry - 1)));
   const sample = Math.min(1, Math.max(0, random()));
   return Math.max(0, Math.round(nominal * (1 + jitterRatio * (2 * sample - 1))));
+}
+
+const HTTP_DATE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+/**
+ * Issue #242: parse a `Retry-After` header into a delay in milliseconds. Only
+ * the two RFC 9110 forms are accepted: whole seconds and an HTTP date. Anything
+ * else returns undefined, so the normal backoff schedule applies.
+ */
+export function parseRetryAfter(value: string | null | undefined, now: number = Date.now()): number | undefined {
+  const text = value?.trim() ?? "";
+  if (/^\d{1,10}$/.test(text)) return Number(text) * 1_000;
+  if (!HTTP_DATE.test(text)) return undefined;
+  const date = Date.parse(text);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
 }
 
 export function signalSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -156,16 +183,18 @@ interface StepOutcome {
 }
 
 export class StellarTestnetGateway implements LedgerGateway {
-  readonly #server: Horizon.Server;
   readonly #options: StellarGatewayOptions;
 
   constructor(
-    horizonUrl: string,
+    private readonly horizonUrl: string,
     private readonly friendbotUrl: string,
     options: StellarGatewayOptions = {},
   ) {
-    this.#server = new Horizon.Server(horizonUrl);
     this.#options = options;
+  }
+
+  get #requestTimeoutMs(): number {
+    return this.#options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
   async execute(scenario: ValidatedScenario, options: LedgerExecutionOptions = {}): Promise<LedgerExecution> {
@@ -198,7 +227,7 @@ export class StellarTestnetGateway implements LedgerGateway {
       const startedAt = clock.isoNow();
       const startMark = clock.monotonicNow();
       try {
-        const result = await executeBounded(definition.id, options, async () => this.executeOperation(definition, accounts, assets));
+        const result = await executeBounded(definition.id, options, async (signal) => this.executeOperation(definition, accounts, assets, signal));
         const timed = withTiming(result, startedAt, startMark, clock);
         const outcome = { result: timed, succeeded: true } satisfies StepOutcome;
         outcomes.set(definition.id, outcome);
@@ -220,7 +249,7 @@ export class StellarTestnetGateway implements LedgerGateway {
 
     for (const definition of scenario.assertions) {
       try {
-        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, options), definition);
+        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, steps, options), definition);
         recordAssertion(assertions, result, options);
       } catch (error) {
         throw normalizeStellarError(error, `assert-${definition.type}`);
@@ -235,9 +264,9 @@ export class StellarTestnetGateway implements LedgerGateway {
       : new Asset(definition.code, required(accounts, definition.issuer).publicKey());
   }
 
-  private async executeOperation(definition: ScenarioStep, accounts: Map<string, Keypair>, assets: Map<string, Asset>): Promise<StepResult> {
+  private async executeOperation(definition: ScenarioStep, accounts: Map<string, Keypair>, assets: Map<string, Asset>, signal: AbortSignal): Promise<StepResult> {
     if (definition.type === "changeTrust") {
-      const response = await this.submit(required(accounts, definition.account), [Operation.changeTrust({ asset: required(assets, definition.asset), ...(definition.limit && { limit: definition.limit }) })]);
+      const response = await this.submit(required(accounts, definition.account), [Operation.changeTrust({ asset: required(assets, definition.asset), ...(definition.limit && { limit: definition.limit }) })], signal);
       return transactionStep(definition.id, definition.type, response);
     }
     if (definition.type === "payment") {
@@ -245,7 +274,7 @@ export class StellarTestnetGateway implements LedgerGateway {
         destination: required(accounts, definition.to).publicKey(),
         asset: required(assets, definition.asset),
         amount: definition.amount,
-      })], definition.memo);
+      })], signal, definition.memo);
       return transactionStep(definition.id, definition.type, response);
     }
     if (definition.type === "manageSellOffer") {
@@ -254,7 +283,7 @@ export class StellarTestnetGateway implements LedgerGateway {
         buying: required(assets, definition.buyingAsset),
         amount: definition.amount,
         price: definition.price,
-      })]);
+      })], signal);
       return transactionStep(definition.id, definition.type, response);
     }
 
@@ -276,7 +305,7 @@ export class StellarTestnetGateway implements LedgerGateway {
         destMin: definition.destMin,
         path,
       });
-    const response = await this.submit(required(accounts, definition.from), [operation]);
+    const response = await this.submit(required(accounts, definition.from), [operation], signal);
     return transactionStep(definition.id, definition.type, response);
   }
 
@@ -295,8 +324,8 @@ export class StellarTestnetGateway implements LedgerGateway {
         let actual: string | null = null;
         if (outcome.succeeded && outcome.result.transactionHash && outcome.result.ledger) {
           const hash = outcome.result.transactionHash;
-          const transaction = await executeBounded(`assert-${definition.type}`, options, async () =>
-            this.withHorizonRetry(() => this.#server.transactions().transaction(hash).call(), "transaction lookup"));
+          const transaction = await executeBounded(`assert-${definition.type}`, options, async (signal) =>
+            this.withHorizonRetry((server) => server.transactions().transaction(hash).call(), "transaction lookup", signal));
           // Only bounded text from the matching successful transaction enters a report.
           if (transaction.hash === hash && transaction.successful && transaction.memo_type === "text" && isTextMemo(transaction.memo)) actual = transaction.memo;
         }
@@ -327,23 +356,23 @@ export class StellarTestnetGateway implements LedgerGateway {
         return comparison(definition.type, true, actual, `Transaction for step ${definition.step} was confirmed.`);
       }
       case "accountExists": {
-        const actual = await executeBounded(`assert-${definition.type}`, options, async () => this.accountExists(required(accounts, definition.account).publicKey()));
+        const actual = await executeBounded(`assert-${definition.type}`, options, async (signal) => this.accountExists(required(accounts, definition.account).publicKey(), signal));
         return comparison(definition.type, true, actual, `Account ${definition.account} exists on Testnet.`);
       }
       case "accountMissing": {
-        const result = await executeBounded(`assert-${definition.type}`, options, async () => this.accountLookupResult(required(accounts, definition.account).publicKey()));
+        const result = await executeBounded(`assert-${definition.type}`, options, async (signal) => this.accountLookupResult(required(accounts, definition.account).publicKey(), signal));
         if (result === "not_found") return comparison(definition.type, true, true, `Account ${definition.account} is absent on Testnet as expected.`);
         if (result === "found") return comparison(definition.type, true, false, `Account ${definition.account} exists on Testnet but was expected to be absent.`);
         throw result;
       }
       case "trustlineExists":
       case "trustlineMissing": {
-        const exists = await executeBounded(`assert-${definition.type}`, options, async () => this.trustlineExists(required(accounts, definition.account).publicKey(), required(assets, definition.asset)));
+        const exists = await executeBounded(`assert-${definition.type}`, options, async (signal) => this.trustlineExists(required(accounts, definition.account).publicKey(), required(assets, definition.asset), signal));
         const expected = definition.type === "trustlineExists";
         return comparison(definition.type, expected, exists, `Trustline ${definition.account}/${definition.asset} is ${expected ? "present" : "absent"}.`);
       }
       case "trustlineLimitEquals": {
-        const actual = await executeBounded(`assert-${definition.type}`, options, async () => this.trustlineLimit(required(accounts, definition.account).publicKey(), required(assets, definition.asset)));
+        const actual = await executeBounded(`assert-${definition.type}`, options, async (signal) => this.trustlineLimit(required(accounts, definition.account).publicKey(), required(assets, definition.asset), signal));
         if (actual === null) {
           return { type: definition.type, status: "failed", expected: canonicalDecimal(definition.limit), actual: null, message: `Trustline ${definition.account}/${definition.asset} does not exist; expected limit ${canonicalDecimal(definition.limit)}.` };
         }
@@ -450,7 +479,7 @@ export class StellarTestnetGateway implements LedgerGateway {
 
       let response: Response;
       try {
-        response = await fetchFn(url, { ...(signal && { signal }) });
+        response = await boundedRequest(this.#requestTimeoutMs, signal, (requestSignal) => fetchFn(url, { signal: requestSignal }));
       } catch (error) {
         if (signal?.aborted) throw error;
         if (attempt >= retryConfig.maxAttempts) {
@@ -502,10 +531,10 @@ export class StellarTestnetGateway implements LedgerGateway {
     ReturnType<typeof Operation.manageSellOffer> |
     ReturnType<typeof Operation.pathPaymentStrictReceive> |
     ReturnType<typeof Operation.pathPaymentStrictSend>
-  >, memo?: string, baseFeeStroops?: number) {
+  >, signal: AbortSignal, memo?: string, baseFeeStroops?: number) {
     const buildAndSign = async () => {
-      const account = await this.withHorizonRetry(() => this.#server.loadAccount(source.publicKey()), "account loading");
-      const timebounds = await this.withHorizonRetry(() => this.#server.fetchTimebounds(60), "transaction submission");
+      const account = await this.withHorizonRetry((server) => server.loadAccount(source.publicKey()), "account loading", signal);
+      const timebounds = await this.withHorizonRetry((server) => server.fetchTimebounds(60), "transaction submission", signal);
       const builder = new TransactionBuilder(account, { fee: baseFeeStroops !== undefined ? String(baseFeeStroops) : BASE_FEE, networkPassphrase: Networks.TESTNET, timebounds });
       if (memo !== undefined) builder.addMemo(Memo.text(memo));
       for (const operation of operations) builder.addOperation(operation);
@@ -515,13 +544,13 @@ export class StellarTestnetGateway implements LedgerGateway {
     };
     const transaction = await buildAndSign();
     try {
-      return await this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
+      return await this.withHorizonRetry((server) => server.submitTransaction(transaction), "transaction submission", signal);
     } catch (error) {
       // tx_bad_seq: sequence number conflict under concurrent runs; refresh and retry once
       const codes = extractStellarResultCodes(error);
       if (codes?.transactionCode === "tx_bad_seq") {
         const retryTx = await buildAndSign();
-        return this.withHorizonRetry(() => this.#server.submitTransaction(retryTx), "transaction submission");
+        return this.withHorizonRetry((server) => server.submitTransaction(retryTx), "transaction submission", signal);
       }
       throw error;
     }
@@ -529,8 +558,8 @@ export class StellarTestnetGateway implements LedgerGateway {
 
   private async readBalanceOrZero(publicKey: string, asset: Asset, options: LedgerExecutionOptions, stepId: string): Promise<string> {
     try {
-      return await executeBounded(stepId, options, async () => {
-        try { return await this.balance(publicKey, asset); }
+      return await executeBounded(stepId, options, async (signal) => {
+        try { return await this.balance(publicKey, asset, signal); }
         catch (error) { if (isNotFound(error)) return "0"; throw error; }
       });
     } catch (error) {
@@ -538,34 +567,34 @@ export class StellarTestnetGateway implements LedgerGateway {
     }
   }
 
-  private async balance(publicKey: string, asset: Asset): Promise<string> {
-    const account = await this.withHorizonRetry(() => this.#server.loadAccount(publicKey), "account loading");
+  private async balance(publicKey: string, asset: Asset, signal: AbortSignal): Promise<string> {
+    const account = await this.withHorizonRetry((server) => server.loadAccount(publicKey), "account loading", signal);
     const found = account.balances.find((balance) => asset.isNative()
       ? balance.asset_type === "native"
       : "asset_code" in balance && balance.asset_code === asset.getCode() && "asset_issuer" in balance && balance.asset_issuer === asset.getIssuer());
     return found?.balance ?? "0";
   }
 
-  private async accountExists(publicKey: string): Promise<boolean> {
-    try { await this.withHorizonRetry(() => this.#server.loadAccount(publicKey), "account loading"); return true; }
+  private async accountExists(publicKey: string, signal: AbortSignal): Promise<boolean> {
+    try { await this.withHorizonRetry((server) => server.loadAccount(publicKey), "account loading", signal); return true; }
     catch (error) { if (isNotFound(error)) return false; throw error; }
   }
 
   /** Returns "found", "not_found", or rethrows if the error is not a 404. */
-  private async accountLookupResult(publicKey: string): Promise<"found" | "not_found" | Error> {
-    try { await this.withHorizonRetry(() => this.#server.loadAccount(publicKey), "account loading"); return "found"; }
+  private async accountLookupResult(publicKey: string, signal: AbortSignal): Promise<"found" | "not_found" | Error> {
+    try { await this.withHorizonRetry((server) => server.loadAccount(publicKey), "account loading", signal); return "found"; }
     catch (error) { if (isNotFound(error)) return "not_found"; throw error; }
   }
 
-  private async trustlineExists(publicKey: string, asset: Asset): Promise<boolean> {
-    const account = await this.withHorizonRetry(() => this.#server.loadAccount(publicKey), "account loading");
+  private async trustlineExists(publicKey: string, asset: Asset, signal: AbortSignal): Promise<boolean> {
+    const account = await this.withHorizonRetry((server) => server.loadAccount(publicKey), "account loading", signal);
     return account.balances.some((balance) => "asset_code" in balance && balance.asset_code === asset.getCode() && "asset_issuer" in balance && balance.asset_issuer === asset.getIssuer());
   }
 
   /** Returns the trustline limit as a decimal string, or null if the trustline does not exist. */
-  private async trustlineLimit(publicKey: string, asset: Asset): Promise<string | null> {
+  private async trustlineLimit(publicKey: string, asset: Asset, signal: AbortSignal): Promise<string | null> {
     try {
-      const account = await this.withHorizonRetry(() => this.#server.loadAccount(publicKey), "account loading");
+      const account = await this.withHorizonRetry((server) => server.loadAccount(publicKey), "account loading", signal);
       const found = account.balances.find((balance) => "asset_code" in balance && balance.asset_code === asset.getCode() && "asset_issuer" in balance && balance.asset_issuer === asset.getIssuer());
       if (!found || !("limit" in found)) return null;
       return (found as { limit: string }).limit;
@@ -576,8 +605,9 @@ export class StellarTestnetGateway implements LedgerGateway {
   }
 
   private async withHorizonRetry<T>(
-    operation: () => Promise<T>,
+    operation: (server: Horizon.Server) => Promise<T>,
     request: "transaction submission" | "account loading" | "transaction lookup",
+    signal: AbortSignal,
   ): Promise<T> {
     const config = {
       maxRetries: Math.max(0, this.#options.horizonRetry?.maxRetries ?? DEFAULT_HORIZON_RETRY_CONFIG.maxRetries),
@@ -585,23 +615,40 @@ export class StellarTestnetGateway implements LedgerGateway {
       maxDelayMs: this.#options.horizonRetry?.maxDelayMs ?? DEFAULT_HORIZON_RETRY_CONFIG.maxDelayMs,
       factor: this.#options.horizonRetry?.factor ?? DEFAULT_HORIZON_RETRY_CONFIG.factor,
       jitterRatio: this.#options.horizonRetry?.jitterRatio ?? DEFAULT_HORIZON_RETRY_CONFIG.jitterRatio,
+      maxElapsedMs: this.#options.horizonRetry?.maxElapsedMs ?? DEFAULT_HORIZON_RETRY_CONFIG.maxElapsedMs,
       random: this.#options.horizonRetry?.random ?? Math.random,
     };
-    const sleepFn = this.#options.sleep ?? signalSleep;
+    const sleepFn = this.#options.sleep ?? ((ms: number) => signalSleep(ms, signal));
+    const clock = this.#options.clock ?? DEFAULT_CLOCK;
+    const startMark = clock.monotonicNow();
+    const elapsedMs = () => Math.max(0, clock.monotonicNow() - startMark);
     let retries = 0;
 
     while (true) {
+      const failure: HorizonFailure = { retryAfter: null };
+      // A retry may only use what is left of the elapsed-time budget.
+      const timeoutMs = retries === 0
+        ? this.#requestTimeoutMs
+        : Math.max(1, Math.min(this.#requestTimeoutMs, config.maxElapsedMs - elapsedMs()));
+      const send = () => boundedRequest(timeoutMs, signal, (requestSignal) =>
+        operation(createHorizonServer(this.horizonUrl, requestSignal, failure)));
       try {
         const breaker = this.#options.horizonCircuitBreaker;
-        return await (breaker ? breaker.execute(operation, isHorizonServiceFailure) : operation());
+        return await (breaker ? breaker.execute(send, isHorizonServiceFailure, () => signal.aborted) : send());
       } catch (error) {
+        // The step or run already ended, so its requests must not be retried.
+        if (signal.aborted) throw signal.reason;
         // An open circuit must fail fast — never retry against it.
         if (error instanceof SafeRunError && error.report.code === "CIRCUIT_OPEN") throw error;
         if (!isRetryableHorizonError(error)) {
           if (isTimeoutError(error)) throw horizonTimeoutError(request);
           throw error;
         }
-        if (retries >= config.maxRetries) {
+        const delay = Math.max(
+          calculateHorizonRetryDelay(retries + 1, config),
+          parseRetryAfter(failure.retryAfter) ?? 0,
+        );
+        if (retries >= config.maxRetries || elapsedMs() + delay >= config.maxElapsedMs) {
           if (isTimeoutError(error)) throw horizonTimeoutError(request, retries);
           throw new SafeRunError({
             code: "HORIZON_UNAVAILABLE",
@@ -611,11 +658,56 @@ export class StellarTestnetGateway implements LedgerGateway {
           });
         }
         retries += 1;
-        const delay = calculateHorizonRetryDelay(retries, config);
         await sleepFn(delay);
       }
     }
   }
+}
+
+/**
+ * Issue #245: run one request under its own timeout. The signal given to
+ * `action` aborts on that timeout or with `signal`. The timeout also settles the
+ * result, so a late response is ignored even if the transport misses the abort.
+ */
+async function boundedRequest<T>(
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  action: (requestSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  return withTimeout(
+    action(signal ? AbortSignal.any([signal, controller.signal]) : controller.signal),
+    timeoutMs,
+    () => new DOMException("The Stellar request timed out.", "TimeoutError"),
+    () => controller.abort(),
+  );
+}
+
+/** Details of a failed Horizon response that the SDK drops from its own errors. */
+interface HorizonFailure { retryAfter: string | null }
+
+/**
+ * Horizon client for a single attempt. The SDK takes no AbortSignal and drops
+ * response headers from its errors, so both are handled with interceptors.
+ */
+function createHorizonServer(horizonUrl: string, signal: AbortSignal, failure: HorizonFailure): Horizon.Server {
+  const server = new Horizon.Server(horizonUrl);
+  server.httpClient.interceptors.request.use((config) => {
+    failure.retryAfter = null;
+    const own = (config as typeof config & { signal?: AbortSignal }).signal;
+    return Object.assign(config, { signal: own ? AbortSignal.any([own, signal]) : signal });
+  });
+  server.httpClient.interceptors.response.use((response) => response, (error: unknown) => {
+    const response = isRecord(error) && isRecord(error.response) ? error.response : undefined;
+    if (response && (response.status === 429 || response.status === 503)) {
+      if (response.headers instanceof Headers) failure.retryAfter = response.headers.get("retry-after");
+      // The SDK reads the status from the body, which a proxy may send as HTML.
+      if (!isRecord(response.data) || typeof response.data.status !== "number") response.data = { status: response.status };
+    }
+    throw error;
+  });
+  return server;
 }
 
 async function executeBounded<T>(stepId: string, options: LedgerExecutionOptions, action: (signal: AbortSignal) => Promise<T>): Promise<T> {

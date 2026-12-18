@@ -24,6 +24,13 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ BODY_LIMIT_BYTES: "99999999" })).toThrow(/BODY_LIMIT_BYTES/);
   });
 
+  it("bounds the Stellar request timeout", () => {
+    expect(loadConfig({}).stellarRequestTimeoutMs).toBe(20_000);
+    expect(loadConfig({ STELLAR_REQUEST_TIMEOUT_MS: "5000" }).stellarRequestTimeoutMs).toBe(5_000);
+    expect(() => loadConfig({ STELLAR_REQUEST_TIMEOUT_MS: "0" })).toThrow(/STELLAR_REQUEST_TIMEOUT_MS/);
+    expect(() => loadConfig({ STELLAR_REQUEST_TIMEOUT_MS: "30001" })).toThrow(/STELLAR_REQUEST_TIMEOUT_MS/);
+  });
+
   it("keeps persistence explicitly disabled unless configured", () => {
     expect(loadConfig({}).persistenceMode).toBe("disabled");
     expect(loadConfig({}).runPersistenceEnabled).toBe(false);

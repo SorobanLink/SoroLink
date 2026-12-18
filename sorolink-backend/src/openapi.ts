@@ -25,6 +25,16 @@ const runRequestSchema = {
   },
 } as const;
 
+/** Issue #243: bounded status and elapsed time for each readiness check. */
+const readinessChecksSchema = {
+  type: "object",
+  required: ["horizon", "database"],
+  properties: {
+    horizon: { type: "object", required: ["status", "elapsedMs"], properties: { status: { enum: ["ready", "timeout", "unavailable"] }, elapsedMs: { type: "integer", minimum: 0 } } },
+    database: { type: "object", required: ["status", "elapsedMs"], properties: { status: { enum: ["disabled", "ready", "timeout", "unavailable"] }, elapsedMs: { type: "integer", minimum: 0 } } },
+  },
+} as const;
+
 export function openApiDocument() {
   return {
     openapi: "3.1.0",
@@ -33,7 +43,7 @@ export function openApiDocument() {
     paths: {
       "/health": { get: { operationId: "getHealth", responses: { "200": { description: "Healthy", content: { "application/json": { schema: { type: "object", required: ["status", "network"], properties: { status: { const: "ok" }, network: { const: "testnet" } } } } } } } } },
       "/metrics": { get: { operationId: "getMetrics", description: "Optional Prometheus text-format process metrics, available only when METRICS_ENABLED=true.", responses: { "200": { description: "Prometheus metrics", content: { "text/plain": { schema: { type: "string" } } } }, "404": { description: "Metrics are disabled" } } } },
-      "/ready": { get: { operationId: "getReadiness", description: "Readiness probe. Performs GET /fee_stats against Horizon and, in persistence mode, SELECT 1 against the database. Use /health for liveness.", responses: { "200": { description: "Ready", content: { "application/json": { schema: { type: "object", required: ["status", "network", "database", "services"], properties: { status: { const: "ready" }, network: { const: "testnet" }, database: { enum: ["disabled", "ready"] }, services: { type: "object", required: ["horizon", "database"], properties: { horizon: { enum: ["ready", "unavailable"] }, database: { enum: ["disabled", "ready", "unavailable"] } } } } } } } }, "503": { description: "Horizon or database unavailable", content: { "application/json": { schema: { type: "object", required: ["status", "network", "database", "services"], properties: { status: { const: "unavailable" }, network: { const: "testnet" }, database: { enum: ["disabled", "ready", "unavailable"] }, services: { type: "object", required: ["horizon", "database"], properties: { horizon: { enum: ["ready", "unavailable"] }, database: { enum: ["disabled", "ready", "unavailable"] } } } } } } } } } } },
+      "/ready": { get: { operationId: "getReadiness", description: "Readiness probe. Performs GET /fee_stats against Horizon and, in persistence mode, SELECT 1 against the database. checks reports the status and elapsed milliseconds of each probe. Use /health for liveness.", responses: { "200": { description: "Ready", content: { "application/json": { schema: { type: "object", required: ["status", "network", "database", "services", "checks"], properties: { status: { const: "ready" }, network: { const: "testnet" }, database: { enum: ["disabled", "ready"] }, services: { type: "object", required: ["horizon", "database"], properties: { horizon: { enum: ["ready", "unavailable"] }, database: { enum: ["disabled", "ready", "unavailable"] } } }, checks: readinessChecksSchema } } } } }, "503": { description: "Horizon or database unavailable", content: { "application/json": { schema: { type: "object", required: ["status", "network", "database", "services", "checks"], properties: { status: { const: "unavailable" }, network: { const: "testnet" }, database: { enum: ["disabled", "ready", "unavailable"] }, services: { type: "object", required: ["horizon", "database"], properties: { horizon: { enum: ["ready", "unavailable"] }, database: { enum: ["disabled", "ready", "unavailable"] } } }, checks: readinessChecksSchema } } } } } } } },
       "/api/v1/scenarios": {
         get: {
           operationId: "listScenarios",

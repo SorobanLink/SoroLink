@@ -37,6 +37,15 @@ and concurrent execution to two runs. Request rates, in-memory retention, body
 size, and concurrency are configurable through the bounded values documented in
 `.env.example`.
 
+Each Horizon or Friendbot request is aborted after `STELLAR_REQUEST_TIMEOUT_MS`
+(20 seconds by default). Horizon 429 and 503 responses are retried up to three
+times within 30 seconds, waiting at least as long as a valid `Retry-After`
+header asks. If that wait does not fit, the request fails instead of retrying
+early.
+
+`GET /ready` reports each dependency under `checks` with a `status` (`ready`,
+`timeout`, `unavailable`, or `disabled`) and its `elapsedMs`.
+
 Run reports are retained in memory for `RUN_RETENTION_MS` (one hour by default),
 with a hard `MAX_STORED_RUNS` limit (500 by default). Expired terminal reports
 are removed on access; when the store is full, the earliest-completed terminal

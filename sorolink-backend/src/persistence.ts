@@ -35,10 +35,11 @@ export class PersistenceCoordinator {
     }
   }
 
-  async check(): Promise<boolean> {
-    if (!this.database) return true;
-    try { await this.database.readiness(); this.state = "ready"; return true; }
-    catch { this.state = "unavailable"; return false; }
+  /** Throws the classified database error when the readiness query fails. */
+  async check(): Promise<void> {
+    if (!this.database) return;
+    try { await this.database.readiness(); this.state = "ready"; }
+    catch (error) { this.state = "unavailable"; throw error; }
   }
 
   async close(): Promise<void> { await this.database?.close(); }

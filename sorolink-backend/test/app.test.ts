@@ -4,7 +4,7 @@ import { closeAfterDrain, type AppInstance } from "../src/app.js";
 import type { LedgerExecution, LedgerExecutionOptions, LedgerGateway, Scenario } from "../src/domain.js";
 import type { AppConfig } from "../src/config.js";
 import { SafeRunError } from "../src/errors.js";
-import { DatabaseUnavailableError } from "../src/database.js";
+import { DatabaseTimeoutError, DatabaseUnavailableError } from "../src/database.js";
 import { RunService, type RunLifecycleLog } from "../src/run-service.js";
 import { InMemoryRunStore } from "../src/run-store.js";
 import { createScenarioRegistry } from "../src/scenarios.js";
@@ -153,6 +153,10 @@ describe("SoroLink API", () => {
       network: "testnet",
       database: "disabled",
       services: { horizon: "ready", database: "disabled" },
+      checks: {
+        horizon: { status: "ready", elapsedMs: expect.any(Number) },
+        database: { status: "disabled", elapsedMs: 0 },
+      },
     });
   });
 
@@ -196,6 +200,10 @@ describe("SoroLink API", () => {
         network: "testnet",
         database: "disabled",
         services: { horizon: "unavailable", database: "disabled" },
+        checks: {
+          horizon: { status: "unavailable", elapsedMs: expect.any(Number) },
+          database: { status: "disabled", elapsedMs: 0 },
+        },
       });
     });
 
@@ -226,6 +234,51 @@ describe("SoroLink API", () => {
 
       expect(response.statusCode).toBe(503);
       expect(response.json()).toMatchObject({ status: "unavailable", services: { horizon: "ready", database: "unavailable" } });
+    });
+
+    it("reports the elapsed time of healthy checks", async () => {
+      let now = 1_000;
+      const app = createApp({
+        clock: () => now,
+        readinessChecks: { horizon: async () => { now += 12; }, database: async () => {} },
+      });
+      const response = await app.inject({ method: "GET", url: "/ready" });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json().checks).toEqual({
+        horizon: { status: "ready", elapsedMs: 12 },
+        database: { status: "ready", elapsedMs: 0 },
+      });
+    });
+
+    it("reports a timed-out check with its elapsed time capped at the timeout", async () => {
+      let now = 1_000;
+      const app = createApp({
+        config: { ...config, readinessTimeoutMs: 20 },
+        clock: () => now,
+        readinessChecks: {
+          horizon: () => { now += 500; return new Promise(() => {}); },
+          database: async () => { throw new DatabaseTimeoutError(); },
+        },
+      });
+      const response = await app.inject({ method: "GET", url: "/ready" });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toMatchObject({
+        services: { horizon: "unavailable", database: "unavailable" },
+        checks: { horizon: { status: "timeout", elapsedMs: 20 }, database: { status: "timeout", elapsedMs: 0 } },
+      });
+    });
+
+    it("never exposes raw dependency errors", async () => {
+      const app = createApp({
+        readinessChecks: { database: async () => { throw new Error("connect failed: postgres://admin:hunter2@db.internal/sorolink"); } },
+      });
+      const response = await app.inject({ method: "GET", url: "/ready" });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json().checks.database).toEqual({ status: "unavailable", elapsedMs: expect.any(Number) });
+      expect(response.body).not.toMatch(/postgres|hunter2|db\.internal|connect failed/);
     });
 
     it("keeps /health a dependency-free liveness check", async () => {

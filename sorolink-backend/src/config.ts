@@ -33,6 +33,8 @@ export interface AppConfig {
   shutdownDrainTimeoutMs?: number;
   /** Cooldown before an open Horizon circuit allows a half-open probe. Default 30 s. */
   horizonCircuitCooldownMs?: number;
+  /** Timeout for each individual Horizon or Friendbot request. Default 20 s. */
+  stellarRequestTimeoutMs?: number;
   /** Timeout for each dependency probe performed by GET /ready. Default 3 s. */
   readinessTimeoutMs?: number;
 }
@@ -92,6 +94,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     databaseIdleTimeoutMs: integerEnv(env, "DATABASE_IDLE_TIMEOUT_MS", 10_000, 1_000, 60_000),
     shutdownDrainTimeoutMs: integerEnv(env, "SHUTDOWN_DRAIN_TIMEOUT_MS", 30_000, 0, 600_000),
     horizonCircuitCooldownMs: integerEnv(env, "HORIZON_CIRCUIT_COOLDOWN_MS", 30_000, 1_000, 600_000),
+    stellarRequestTimeoutMs: integerEnv(env, "STELLAR_REQUEST_TIMEOUT_MS", 20_000, 500, 30_000),
     readinessTimeoutMs: integerEnv(env, "READINESS_TIMEOUT_MS", 3_000, 100, 30_000),
     ...(env.DATABASE_URL && { databaseUrl: env.DATABASE_URL }),
     ...(env.SCENARIO_DIRECTORY && { scenarioDirectory: env.SCENARIO_DIRECTORY }),

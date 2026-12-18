@@ -321,6 +321,7 @@ starts; restart it after changing them.
 | `STELLAR_FRIENDBOT_URL` | `https://friendbot.stellar.org` | Must be this exact HTTPS URL | Friendbot endpoint. Other URLs are rejected. All modes. |
 | `RUN_TIMEOUT_MS` | `120000` | Milliseconds; integer, `1000`-`600000` | Maximum total duration of one run. All modes. |
 | `STEP_TIMEOUT_MS` | `30000` | Milliseconds; integer, `500`-`120000` | Maximum duration of one scenario step. All modes. |
+| `STELLAR_REQUEST_TIMEOUT_MS` | `20000` | Milliseconds; integer, `500`-`30000` | Abortable timeout for each Horizon or Friendbot request. All modes. |
 | `MAX_CONCURRENT_RUNS` | `2` | Active runs; integer, `1`-`20` | Maximum simultaneous executions; excess starts are rejected, not queued. All modes. |
 | `METRICS_ENABLED` | `false` | Literal `true` or `false` | Enables the process-local aggregate `GET /metrics` endpoint. Disabled by default; when enabled, restrict access to trusted monitoring systems on a private network or behind an authenticated/allowlisted reverse proxy. Metrics reset on restart and are per process. |
 | `MAX_STORED_RUNS` | `500` | Runs; integer, `10`-`10000` | In-memory run-store capacity only; ignored by the PostgreSQL run store. |

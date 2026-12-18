@@ -4,7 +4,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import type { AppConfig } from "./config.js";
 import type { LedgerGateway, RunReport, ValidatedScenario } from "./domain.js";
 import { RunCapacityError, RunAlreadyTerminalError, RunNotFoundError } from "./errors.js";
-import { DatabaseUnavailableError } from "./database.js";
+import { DatabaseTimeoutError, DatabaseUnavailableError } from "./database.js";
 import { openApiDocument } from "./openapi.js";
 import { FixedWindowRateLimiter } from "./rate-limiter.js";
 import { RunService, type RunLifecycleLogger } from "./run-service.js";
@@ -61,6 +61,8 @@ export async function closeAfterDrain(app: DrainableApp, timeoutMs: number): Pro
 
 export type ReadinessCheck = (signal: AbortSignal) => Promise<unknown>;
 type ServiceStatus = "ready" | "unavailable" | "disabled";
+/** Issue #243: per-dependency diagnostics; raw errors never leave the process. */
+interface ReadinessResult { status: ServiceStatus | "timeout"; elapsedMs: number }
 
 interface BuildAppOptions {
   config: AppConfig;
@@ -217,6 +219,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   const ledger = options.ledger ?? new StellarTestnetGateway(options.config.horizonUrl, options.config.friendbotUrl, {
     fundingConcurrency: options.config.maxConcurrentFriendbotRequests,
     horizonCircuitBreaker: horizonCircuit,
+    ...(options.config.stellarRequestTimeoutMs !== undefined && { requestTimeoutMs: options.config.stellarRequestTimeoutMs }),
   });
   const runs = new RunService(persistence.runStore ?? new InMemoryRunStore(options.config.maxStoredRuns, options.config.runRetentionMs, clock), ledger, {
     maxConcurrentRuns: options.config.maxConcurrentRuns, runTimeoutMs: options.config.runTimeoutMs, stepTimeoutMs: options.config.stepTimeoutMs,
@@ -264,15 +267,20 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     if (!response.ok) throw new Error(`Horizon readiness probe returned ${response.status}`);
   });
   const databaseCheck: ReadinessCheck | undefined = options.readinessChecks?.database ?? (persistence.database
-    ? async () => { if (!(await persistence.check())) throw new Error("Database readiness probe failed"); }
+    ? () => persistence.check()
     : undefined);
+  const readinessClock = options.clock ?? (() => performance.now());
   app.get("/ready", async (_request, reply) => {
-    const [horizon, database] = await Promise.all([
-      probe(horizonCheck, readinessTimeoutMs),
-      databaseCheck ? probe(databaseCheck, readinessTimeoutMs) : Promise.resolve<ServiceStatus>("disabled"),
+    const [horizonResult, databaseResult] = await Promise.all([
+      probe(horizonCheck, readinessTimeoutMs, readinessClock),
+      databaseCheck
+        ? probe(databaseCheck, readinessTimeoutMs, readinessClock)
+        : Promise.resolve<ReadinessResult>({ status: "disabled", elapsedMs: 0 }),
     ]);
+    const horizon = serviceStatus(horizonResult);
+    const database = serviceStatus(databaseResult);
     const ready = horizon === "ready" && database !== "unavailable";
-    const body = { status: ready ? "ready" : "unavailable", network: "testnet", database, services: { horizon, database } };
+    const body = { status: ready ? "ready" : "unavailable", network: "testnet", database, services: { horizon, database }, checks: { horizon: horizonResult, database: databaseResult } };
     return ready ? body : reply.code(503).send(body);
   });
   app.get("/openapi.json", async () => openApiDocument());
@@ -532,18 +540,26 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   return instance;
 }
 
-async function probe(check: ReadinessCheck, timeoutMs: number): Promise<ServiceStatus> {
+/** `services` keeps its original values: a timed-out dependency is unavailable. */
+function serviceStatus(result: ReadinessResult): ServiceStatus {
+  return result.status === "timeout" ? "unavailable" : result.status;
+}
+
+async function probe(check: ReadinessCheck, timeoutMs: number, now: () => number): Promise<ReadinessResult> {
+  const startedAt = now();
+  const elapsedMs = () => Math.min(timeoutMs, Math.max(0, Math.round(now() - startedAt)));
+  let timedOut = false;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => { controller.abort(); reject(new Error("Readiness probe timed out")); }, timeoutMs);
+    timer = setTimeout(() => { timedOut = true; controller.abort(); reject(new Error("Readiness probe timed out")); }, timeoutMs);
     timer.unref?.();
   });
   try {
     await Promise.race([check(controller.signal), timeout]);
-    return "ready";
-  } catch {
-    return "unavailable";
+    return { status: "ready", elapsedMs: elapsedMs() };
+  } catch (error) {
+    return { status: timedOut || error instanceof DatabaseTimeoutError ? "timeout" : "unavailable", elapsedMs: elapsedMs() };
   } finally {
     if (timer) clearTimeout(timer);
   }
