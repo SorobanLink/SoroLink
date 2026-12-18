@@ -178,12 +178,25 @@ async function migrationFiles(directory: string) {
 }
 
 function classifyDatabaseError(error: unknown): Error {
+  if (error instanceof DatabasePoolExhaustedError || error instanceof DatabaseTimeoutError || error instanceof DatabaseUnavailableError) return error;
+  if (isPoolAcquisitionTimeout(error)) return new DatabasePoolExhaustedError();
   if (error instanceof Error && (/checksum mismatch/.test(error.message) || "code" in error && typeof error.code === "string" && !isAvailabilityCode(error.code))) return error;
   if (error instanceof Error && "code" in error) {
     if ((error as { code?: unknown }).code === "53300") return new DatabasePoolExhaustedError();
     if ((error as { code?: unknown }).code === "57014") return new DatabaseTimeoutError();
   }
   return new DatabaseUnavailableError();
+}
+
+/**
+ * True when pg's pool refused to hand out a client before `connectionTimeoutMillis`
+ * elapsed. pg reports this as a plain Error with no SQLSTATE code, so it must be
+ * detected by message shape; the raw driver message is never propagated.
+ */
+function isPoolAcquisitionTimeout(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const message = error.message.toLowerCase();
+  return message.includes("timeout exceeded when trying to connect") || message.includes("connection timeout");
 }
 
 function isAvailabilityCode(code: string): boolean {

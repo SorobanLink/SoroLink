@@ -9,6 +9,46 @@ export class SafeRunError extends Error {
 
 const TESTNET_RETRY_SUGGESTION = "This may be a temporary Testnet issue. Try again.";
 
+export interface PublicErrorCodeEntry {
+  readonly code: string;
+  readonly status: number;
+}
+
+/**
+ * Authoritative catalogue of public API error codes and their HTTP status.
+ * OpenAPI and API documentation must include every entry here.
+ */
+export const PUBLIC_ERROR_CODES: readonly PublicErrorCodeEntry[] = Object.freeze([
+  Object.freeze({ code: "INVALID_REQUEST", status: 400 }),
+  Object.freeze({ code: "INVALID_SCENARIO", status: 400 }),
+  Object.freeze({ code: "SCENARIO_NOT_FOUND", status: 404 }),
+  Object.freeze({ code: "RUN_NOT_FOUND", status: 404 }),
+  Object.freeze({ code: "RUN_NOT_COMPLETE", status: 409 }),
+  Object.freeze({ code: "NETWORK_UNAVAILABLE", status: 503 }),
+  Object.freeze({ code: "FRIENDBOT_UNAVAILABLE", status: 503 }),
+  Object.freeze({ code: "HORIZON_UNAVAILABLE", status: 503 }),
+  Object.freeze({ code: "TRANSACTION_FAILED", status: 422 }),
+  Object.freeze({ code: "ASSERTION_FAILED", status: 422 }),
+  Object.freeze({ code: "RATE_LIMITED", status: 429 }),
+  Object.freeze({ code: "SCENARIO_VERSION_NOT_FOUND", status: 404 }),
+  Object.freeze({ code: "SCENARIO_VERSION_MISMATCH", status: 409 }),
+  Object.freeze({ code: "IDEMPOTENCY_CONFLICT", status: 409 }),
+  Object.freeze({ code: "IDEMPOTENCY_CAPACITY", status: 503 }),
+  Object.freeze({ code: "RUNNER_AT_CAPACITY", status: 503 }),
+  Object.freeze({ code: "STEP_TIMEOUT", status: 504 }),
+  Object.freeze({ code: "RUN_TIMEOUT", status: 504 }),
+  Object.freeze({ code: "OPTIMISTIC_CONCURRENCY_CONFLICT", status: 409 }),
+  Object.freeze({ code: "SERVER_SHUTDOWN", status: 503 }),
+  Object.freeze({ code: "PERSISTENCE_REQUIRED", status: 503 }),
+  Object.freeze({ code: "UNSUPPORTED_MEDIA_TYPE", status: 415 }),
+  Object.freeze({ code: "INTERNAL_ERROR", status: 500 }),
+  Object.freeze({ code: "DATABASE_POOL_EXHAUSTED", status: 503 }),
+]);
+
+export function publicErrorStatus(code: string): number | undefined {
+  return PUBLIC_ERROR_CODES.find((entry) => entry.code === code)?.status;
+}
+
 export function friendbotTimeoutError(failedStepId: string): SafeRunError {
   return new SafeRunError({
     code: "FRIENDBOT_UNAVAILABLE",
@@ -36,6 +76,18 @@ export function horizonTimeoutError(
     category: "network",
     retryable: true,
   });
+}
+
+export class DatabasePoolExhaustedError extends SafeRunError {
+  constructor() {
+    super({
+      code: "DATABASE_POOL_EXHAUSTED",
+      message: "The service is temporarily unable to acquire a database connection. Try again later.",
+      category: "capacity",
+      retryable: true,
+    });
+    this.name = "DatabasePoolExhaustedError";
+  }
 }
 
 export class RunCapacityError extends SafeRunError {

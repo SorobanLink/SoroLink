@@ -198,6 +198,86 @@ if (missingOps.length > 0) {
   console.log("✓ All expected API operations are present");
 }
 
+// Validate API error-code documentation against the authoritative catalogue
+console.log("\nValidating API error-code documentation...");
+
+function loadErrorCatalogue() {
+  const errorsPath = resolve(backendDir, "src/errors.ts");
+  const errorsContent = readFileSync(errorsPath, "utf8");
+
+  // Extract the exported public error catalogue entries: { code: "...", httpStatus: N }
+  const catalogue = new Map();
+  const entryRegex = /code:\s*["']([A-Z0-9_]+)["'][\s\S]*?httpStatus:\s*(\d{3})/g;
+  let match;
+  while ((match = entryRegex.exec(errorsContent)) !== null) {
+    catalogue.set(match[1], Number(match[2]));
+  }
+  return catalogue;
+}
+
+function extractOpenApiErrorCodes() {
+  const openApiPath = resolve(backendDir, "src/openapi.ts");
+  const openApiContent = readFileSync(openApiPath, "utf8");
+  const codes = new Map();
+
+  // Match documented error entries like: code: "RUN_NOT_FOUND", httpStatus: 404
+  const entryRegex = /code:\s*["']([A-Z0-9_]+)["'][\s\S]*?httpStatus:\s*(\d{3})/g;
+  let match;
+  while ((match = entryRegex.exec(openApiContent)) !== null) {
+    codes.set(match[1], Number(match[2]));
+  }
+  return codes;
+}
+
+function extractDocsErrorCodes() {
+  const docsPath = resolve(backendDir, "..", "sorolink-docs", "API.md");
+  const docsContent = readFileSync(docsPath, "utf8");
+  const codes = new Map();
+
+  // Match markdown table rows: | `CODE` | 404 | ...
+  const rowRegex = /\|\s*`?([A-Z][A-Z0-9_]+)`?\s*\|\s*(\d{3})\s*\|/g;
+  let match;
+  while ((match = rowRegex.exec(docsContent)) !== null) {
+    codes.set(match[1], Number(match[2]));
+  }
+  return codes;
+}
+
+const errorCatalogue = loadErrorCatalogue();
+if (errorCatalogue.size === 0) {
+  console.error("✗ No public error codes found in src/errors.ts");
+  errors++;
+} else {
+  const openApiCodes = extractOpenApiErrorCodes();
+  const docsCodes = extractDocsErrorCodes();
+
+  for (const [code, status] of errorCatalogue.entries()) {
+    if (!openApiCodes.has(code)) {
+      console.error(`✗ Error code ${code} missing from src/openapi.ts`);
+      errors++;
+    } else if (openApiCodes.get(code) !== status) {
+      console.error(
+        `✗ Error code ${code} HTTP status mismatch in src/openapi.ts (expected ${status}, found ${openApiCodes.get(code)})`
+      );
+      errors++;
+    }
+
+    if (!docsCodes.has(code)) {
+      console.error(`✗ Error code ${code} missing from sorolink-docs/API.md`);
+      errors++;
+    } else if (docsCodes.get(code) !== status) {
+      console.error(
+        `✗ Error code ${code} HTTP status mismatch in sorolink-docs/API.md (expected ${status}, found ${docsCodes.get(code)})`
+      );
+      errors++;
+    }
+  }
+
+  if (errors === 0) {
+    console.log(`✓ All ${errorCatalogue.size} public error codes documented consistently`);
+  }
+}
+
 // Summary
 console.log(`\n${errors === 0 ? "✓" : "✗"} API contract validation ${errors === 0 ? "passed" : "failed"}`);
 

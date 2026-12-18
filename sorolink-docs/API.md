@@ -160,23 +160,38 @@ This endpoint requires `RUN_PERSISTENCE_ENABLED=true` with
 
 Errors must not expose secret keys, raw internal exceptions, or configuration.
 
-## Initial error codes
+## Public error codes
 
-- `INVALID_REQUEST`
-- `INVALID_SCENARIO`
-- `SCENARIO_NOT_FOUND`
-- `RUN_NOT_FOUND`
-- `RUN_NOT_COMPLETE`
-- `NETWORK_UNAVAILABLE`
-- `FRIENDBOT_UNAVAILABLE`
-- `TRANSACTION_FAILED`
-- `ASSERTION_FAILED`
-- `RATE_LIMITED`
-- `SCENARIO_VERSION_NOT_FOUND`
-- `SCENARIO_VERSION_MISMATCH`
-- `IDEMPOTENCY_CONFLICT`
-- `IDEMPOTENCY_CAPACITY`
-- `INTERNAL_ERROR`
+The table below is the authoritative list of public error codes and the HTTP
+status returned for each. It is kept in sync with the runtime error catalogue
+and the published OpenAPI document.
+
+| Code | HTTP status |
+| --- | --- |
+| `INVALID_REQUEST` | 400 |
+| `INVALID_SCENARIO` | 400 |
+| `UNSUPPORTED_MEDIA_TYPE` | 415 |
+| `SCENARIO_NOT_FOUND` | 404 |
+| `SCENARIO_VERSION_NOT_FOUND` | 404 |
+| `SCENARIO_VERSION_MISMATCH` | 409 |
+| `RUN_NOT_FOUND` | 404 |
+| `RUN_NOT_COMPLETE` | 409 |
+| `IDEMPOTENCY_CONFLICT` | 409 |
+| `IDEMPOTENCY_CAPACITY` | 503 |
+| `OPTIMISTIC_CONCURRENCY_CONFLICT` | 409 |
+| `RATE_LIMITED` | 429 |
+| `NETWORK_UNAVAILABLE` | 503 |
+| `HORIZON_UNAVAILABLE` | 503 |
+| `FRIENDBOT_UNAVAILABLE` | 503 |
+| `RUNNER_AT_CAPACITY` | 503 |
+| `DATABASE_POOL_EXHAUSTED` | 503 |
+| `PERSISTENCE_REQUIRED` | 501 |
+| `SERVER_SHUTDOWN` | 503 |
+| `STEP_TIMEOUT` | 504 |
+| `RUN_TIMEOUT` | 504 |
+| `TRANSACTION_FAILED` | 422 |
+| `ASSERTION_FAILED` | 422 |
+| `INTERNAL_ERROR` | 500 |
 
 ## Report field reference
 

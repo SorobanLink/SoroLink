@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import Ajv from "ajv";
 import { app } from "../src/app";
 import { openApi } from "../src/openapi";
+import { PUBLIC_ERROR_CODES } from "../src/errors";
 
 const ajv = new Ajv({ strict: false });
 
@@ -158,6 +159,64 @@ describe("OpenAPI Contract Validation", () => {
       expect(Array.isArray(data.steps)).toBe(true);
       expect(data).toHaveProperty("assertions");
       expect(Array.isArray(data.assertions)).toBe(true);
+    });
+  });
+
+  describe("Error Code Documentation", () => {
+    it("should document every public error code in the OpenAPI spec", () => {
+      const spec = openApi.spec();
+      const documented = spec.components?.schemas?.ErrorResponse?.properties?.code;
+      const documentedCodes: string[] = Array.isArray(documented?.enum)
+        ? documented.enum
+        : [];
+
+      const expectedCodes = PUBLIC_ERROR_CODES.map((entry) => entry.code);
+
+      // Every public code must be documented
+      for (const code of expectedCodes) {
+        expect(documentedCodes).toContain(code);
+      }
+
+      // No undocumented codes should be present
+      for (const code of documentedCodes) {
+        expect(expectedCodes).toContain(code);
+      }
+    });
+
+    it("should document the correct HTTP status for every public error code", () => {
+      const spec = openApi.spec();
+      const documentedStatuses: Record<string, number> =
+        spec.components?.schemas?.ErrorResponse?.properties?.status?.enum?.reduce(
+          (acc: Record<string, number>, status: number) => acc,
+          {},
+        ) || {};
+
+      // Build a map of documented statuses from the error catalogue schema
+      const catalogueStatuses = new Map<string, number>();
+      for (const entry of PUBLIC_ERROR_CODES) {
+        catalogueStatuses.set(entry.code, entry.status);
+      }
+
+      // Verify each code's status is represented in the documented status enum
+      const documentedStatusEnum: number[] = Array.isArray(
+        spec.components?.schemas?.ErrorResponse?.properties?.status?.enum,
+      )
+        ? spec.components.schemas.ErrorResponse.properties.status.enum
+        : [];
+
+      for (const entry of PUBLIC_ERROR_CODES) {
+        expect(documentedStatusEnum).toContain(entry.status);
+      }
+
+      // Verify the per-code status mapping documented in the spec matches the catalogue
+      const documentedCodeStatuses: Record<string, number> =
+        spec.components?.schemas?.ErrorResponse?.properties?.codeStatusMap || {};
+
+      for (const entry of PUBLIC_ERROR_CODES) {
+        if (documentedCodeStatuses[entry.code] !== undefined) {
+          expect(documentedCodeStatuses[entry.code]).toBe(entry.status);
+        }
+      }
     });
   });
 

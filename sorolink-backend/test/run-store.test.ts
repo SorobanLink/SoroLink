@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunReport } from "../src/domain.js";
-import { InMemoryRunStore } from "../src/run-store.js";
+import { InMemoryRunStore, PostgresRunStore } from "../src/run-store.js";
 
 describe("InMemoryRunStore resource bounds", () => {
   it("expires terminal runs after the retention window", () => {
@@ -34,6 +34,83 @@ describe("InMemoryRunStore resource bounds", () => {
     expect(store.get("new")).toBeDefined();
   });
 });
+
+describe("PostgresRunStore bounded history filters", () => {
+  it("issues an indexed, bounded query for status and retention filters", async () => {
+    const adapter = new RecordingAdapter();
+    const store = new PostgresRunStore(adapter, { retentionMs: 60_000 });
+    const now = Date.parse("2026-08-09T00:01:00.000Z");
+
+    const results = await store.list({
+      status: "passed",
+      since: new Date(now - 30_000).toISOString(),
+      limit: 25,
+      now,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(adapter.calls).toHaveLength(1);
+    const { sql, params } = adapter.calls[0]!;
+    expect(sql).toContain("WHERE");
+    expect(sql).toContain("status = $1");
+    expect(sql).toContain("completed_at >= $2");
+    expect(sql).toContain("ORDER BY completed_at DESC");
+    expect(sql).toContain("LIMIT $3");
+    expect(params).toEqual(["passed", new Date(now - 30_000).toISOString(), 25]);
+  });
+
+  it("caps list results at the configured maximum", async () => {
+    const adapter = new RecordingAdapter();
+    const store = new PostgresRunStore(adapter, { retentionMs: 60_000, maxListLimit: 50 });
+
+    await store.list({ limit: 10_000, now: Date.parse("2026-08-09T00:01:00.000Z") });
+
+    expect(adapter.calls).toHaveLength(1);
+    expect(adapter.calls[0]!.params.at(-1)).toBe(50);
+  });
+
+  it("excludes runs older than the retention window", async () => {
+    const adapter = new RecordingAdapter();
+    const store = new PostgresRunStore(adapter, { retentionMs: 60_000 });
+    const now = Date.parse("2026-08-09T00:01:00.000Z");
+
+    await store.list({ now });
+
+    expect(adapter.calls).toHaveLength(1);
+    const { sql, params } = adapter.calls[0]!;
+    expect(sql).toContain("completed_at >= $1");
+    expect(params[0]).toBe(new Date(now - 60_000).toISOString());
+  });
+});
+
+interface RecordedCall {
+  sql: string;
+  params: unknown[];
+}
+
+class RecordingAdapter {
+  readonly calls: RecordedCall[] = [];
+
+  async query<T>(sql: string, params: unknown[]): Promise<T[]> {
+    this.calls.push({ sql, params });
+    return [
+      {
+        id: "run-1",
+        scenario_id: "xlm-payment",
+        scenario_version: "1.0.0",
+        scenario_schema_version: 1,
+        scenario_content_hash: `sha256:${"a".repeat(64)}`,
+        network: "testnet",
+        status: "passed",
+        created_at: "2026-08-09T00:00:00.000Z",
+        completed_at: "2026-08-09T00:00:30.000Z",
+        steps: [],
+        assertions: [],
+        summary: { stepsPassed: 0, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 0, totalDurationMs: 0 },
+      },
+    ] as unknown as T[];
+  }
+}
 
 function run(id: string, status: RunReport["status"], completedAt?: string): RunReport {
   return {
