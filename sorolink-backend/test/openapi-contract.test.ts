@@ -36,6 +36,43 @@ describe("OpenAPI Contract Validation", () => {
     });
   });
 
+  describe("GET /api/v1/scenarios/fingerprint", () => {
+    it("should return fingerprint and version metadata without definitions", async () => {
+      const result = await app.inject({
+        method: "GET",
+        url: "/api/v1/scenarios/fingerprint",
+      });
+
+      expect(result.statusCode).toBe(200);
+      const data = JSON.parse(result.body);
+
+      expect(typeof data.fingerprint).toBe("string");
+      expect(data.fingerprint.length).toBeGreaterThan(0);
+      expect(data).toHaveProperty("version");
+      expect(data).not.toHaveProperty("items");
+      expect(data).not.toHaveProperty("scenarios");
+      expect(data).not.toHaveProperty("definitions");
+    });
+  });
+
+  describe("GET /ready", () => {
+    it("should expose run-capacity counts in readiness detail", async () => {
+      const result = await app.inject({
+        method: "GET",
+        url: "/ready",
+      });
+
+      expect([200, 503]).toContain(result.statusCode);
+      const data = JSON.parse(result.body);
+
+      expect(data).toHaveProperty("details");
+      const details = data.details;
+      expect(details).toHaveProperty("runCapacity");
+      expect(typeof details.runCapacity.configured).toBe("number");
+      expect(typeof details.runCapacity.active).toBe("number");
+    });
+  });
+
   describe("POST /api/v1/scenarios/validate", () => {
     it("should validate scenario and return matching contract", async () => {
       const scenario = {
@@ -189,6 +226,17 @@ describe("OpenAPI Contract Validation", () => {
       });
 
       expect([409, 400]).toContain(result.statusCode);
+    });
+
+    it("should document 409 finalization conflict response", () => {
+      const paths = spec.paths || {};
+      const finalizePath = Object.keys(paths).find((p) => p.includes("finalize"));
+      if (!finalizePath) {
+        return;
+      }
+      const postOp = (paths[finalizePath] as any).post;
+      expect(postOp).toBeTruthy();
+      expect(postOp.responses).toHaveProperty("409");
     });
 
     it("should validate decimal fields as strings", async () => {
