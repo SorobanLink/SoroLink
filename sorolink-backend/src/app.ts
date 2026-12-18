@@ -10,7 +10,7 @@ import { FixedWindowRateLimiter } from "./rate-limiter.js";
 import { RunService, type RunLifecycleLogger } from "./run-service.js";
 import { InMemoryRunStore, type RunExportRow } from "./run-store.js";
 import { parseScenario, prepareScenario, parseScenarioSchemaOnly, prepareScenarioSchemaOnly, canonicalJson } from "./scenario-loader.js";
-import { scenarioSchemaV1, ScenarioValidationError, semverVersion } from "./scenario-schema.js";
+import { scenarioSchemaV1, ScenarioValidationError, semverVersion, MAX_VALIDATION_ISSUES } from "./scenario-schema.js";
 import { createScenarioRegistry } from "./scenarios.js";
 import { StellarTestnetGateway } from "./stellar-gateway.js";
 import { PersistenceCoordinator } from "./persistence.js";
@@ -141,6 +141,15 @@ const validateQuerySchema = {
   properties: { dryRun: { type: "string", enum: ["true", "false"] } },
 } as const;
 
+/** Issue #257: maximum number of definitions accepted by the bulk validation endpoint. */
+const BULK_VALIDATE_MAX_ITEMS = 10;
+
+/** Issue #256: maximum length of a single validation issue path/message. */
+const VALIDATION_ISSUE_MAX_LENGTH = 500;
+
+/** Issue #258: the only content encodings accepted on request bodies. */
+const SUPPORTED_CONTENT_ENCODINGS = new Set(["identity"]);
+
 /** Maximum Idempotency-Key length accepted (issue #72). */
 const IDEMPOTENCY_KEY_MAX_LENGTH = 128;
 
@@ -167,6 +176,19 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-request-id", request.id);
+  });
+  // Issue #258: reject unsupported or malformed Content-Encoding values before
+  // any body parsing happens, so compressed/unknown encodings cannot bypass the
+  // configured body-size expectations.
+  app.addHook("onRequest", async (request, reply) => {
+    const encoding = request.headers["content-encoding"];
+    if (encoding === undefined) return;
+    const raw = Array.isArray(encoding) ? encoding.join(",") : encoding;
+    const tokens = raw.split(",").map((token) => token.trim().toLowerCase());
+    const valid = tokens.length > 0 && tokens.every((token) => token.length > 0 && SUPPORTED_CONTENT_ENCODINGS.has(token));
+    if (!valid) {
+      return reply.code(415).send(apiError("UNSUPPORTED_CONTENT_ENCODING", "The request content encoding is not supported.", request.id));
+    }
   });
   app.addContentTypeParser(["application/yaml", "application/x-yaml", "text/yaml"], { parseAs: "string" }, (_request, body, done) => done(null, body));
   // Issue #77: fastify's default text/plain parser would otherwise accept
@@ -346,6 +368,48 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     };
   });
 
+  // ── Issue #257: bounded bulk validation of scenario definitions ───────────
+  app.post("/api/v1/scenarios/validate-bulk", async (request, reply) => {
+    const body = request.body;
+    const items = Array.isArray(body)
+      ? body
+      : typeof body === "object" && body !== null && Array.isArray((body as { definitions?: unknown }).definitions)
+        ? (body as { definitions: unknown[] }).definitions
+        : undefined;
+    if (!items) {
+      return reply.code(400).send(apiError("INVALID_REQUEST", "Request body must be an array of scenario definitions or an object with a definitions array.", request.id));
+    }
+    if (items.length > BULK_VALIDATE_MAX_ITEMS) {
+      return reply.code(400).send(apiError("INVALID_REQUEST", `At most ${BULK_VALIDATE_MAX_ITEMS} definitions may be validated per request.`, request.id));
+    }
+    const contentType = request.headers["content-type"];
+    const results = items.map((item, index) => {
+      try {
+        const scenario = submittedScenarioSchemaOnly(item, contentType);
+        return {
+          index,
+          valid: true,
+          scenarioId: scenario.id,
+          scenarioVersion: scenario.version,
+          schemaVersion: scenario.schemaVersion,
+          contentHash: scenario.contentHash,
+          issues: [],
+        };
+      } catch (error) {
+        if (error instanceof ScenarioValidationError) {
+          return {
+            index,
+            valid: false,
+            issues: structuredValidationIssues(error.issues),
+            ...(error.truncated ? { truncated: true } : {}),
+          };
+        }
+        throw error;
+      }
+    });
+    return { results, count: results.length, maxItems: BULK_VALIDATE_MAX_ITEMS };
+  });
+
   // ── Issue #71: exact version run creation + Issue #72: idempotency ────────
   app.post<{ Body: { scenarioId: string; scenarioVersion?: string; inputs?: Record<string, never> } }>("/api/v1/runs", { schema: { body: runBodySchema } }, async (request, reply) => {
     const { scenarioId, scenarioVersion } = request.body;
@@ -491,15 +555,17 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     // sanitized availability error — never the underlying ScenarioIntegrityError detail.
     if (error instanceof ScenarioIntegrityError) return reply.code(503).send(apiError("CATALOGUE_INTEGRITY_ERROR", "The published scenario catalogue is temporarily unavailable.", request.id));
     if (error instanceof ScenarioValidationError) {
-      const base = apiError("INVALID_SCENARIO", error.message, request.id, error.issues);
+      const issues = error.issues.slice(0, MAX_VALIDATION_ISSUES).map(sanitizeValidationIssue);
+      const truncated = error.truncated || error.issues.length > MAX_VALIDATION_ISSUES;
+      const base = apiError("INVALID_SCENARIO", error.message, request.id, issues);
       if (isDryRunRequest(request.url)) {
-        const errors = error.issues.map((message) => {
+        const errors = issues.map((message) => {
           const ajvPath = /^\/[^ ]+/.exec(message)?.[0];
           return { code: "INVALID_SCENARIO", ...(ajvPath ? { path: ajvPath } : {}), message };
         });
-        return reply.code(400).send({ valid: false, errors, error: { ...base.error, errors } });
+        return reply.code(400).send({ valid: false, errors, truncated, error: { ...base.error, errors, truncated } });
       }
-      return reply.code(400).send(base);
+      return reply.code(400).send({ ...base, ...(truncated ? { truncated: true } : {}) });
     }
     if (isInvalidJsonBodyError(error)) {
       if (isScenarioDefinitionPath(request.url)) {
@@ -739,6 +805,21 @@ function submittedScenarioSchemaOnly(body: unknown, contentType: string | undefi
   return prepareScenarioSchemaOnly(body);
 }
 function apiError(code: string, message: string, requestId: string, details: string[] = []) { return { error: { code, message, requestId, details: details.slice(0, 50) } }; }
+
+/** Issue #256: bound and sanitize a single validation issue message. */
+function sanitizeValidationIssue(message: string): string {
+  const cleaned = message.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  return cleaned.length > VALIDATION_ISSUE_MAX_LENGTH ? `${cleaned.slice(0, VALIDATION_ISSUE_MAX_LENGTH)}…` : cleaned;
+}
+
+/** Issue #257: structured validation issues for bulk validation results. */
+function structuredValidationIssues(issues: string[]): { code: string; path?: string; message: string }[] {
+  return issues.slice(0, MAX_VALIDATION_ISSUES).map((raw) => {
+    const message = sanitizeValidationIssue(raw);
+    const ajvPath = /^\/[^ ]+/.exec(message)?.[0];
+    return { code: "INVALID_SCENARIO", ...(ajvPath ? { path: ajvPath } : {}), message };
+  });
+}
 function isValidationError(error: unknown): error is { validation: unknown } { return typeof error === "object" && error !== null && "validation" in error; }
 function hasStatus(error: unknown, status: number): boolean { return typeof error === "object" && error !== null && "statusCode" in error && error.statusCode === status; }
 function isInvalidJsonBodyError(error: unknown): boolean {

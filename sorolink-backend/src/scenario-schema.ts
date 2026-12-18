@@ -82,10 +82,56 @@ export const scenarioSchemaV1 = {
 const ajv = new Ajv({ allErrors: true, strict: true });
 const validateSchema = ajv.compile<ScenarioDefinition>(scenarioSchemaV1);
 
+/**
+ * Issue #256: maximum number of validation issues returned to a client.
+ * When more issues are detected, the list is truncated and a final indicator
+ * issue is appended so callers can tell that details were omitted.
+ */
+export const MAX_VALIDATION_ISSUES = 50;
+const MAX_ISSUE_PATH_LENGTH = 200;
+const MAX_ISSUE_MESSAGE_LENGTH = 300;
+const MAX_ISSUE_LENGTH = MAX_ISSUE_PATH_LENGTH + MAX_ISSUE_MESSAGE_LENGTH + 2;
+const TRUNCATION_INDICATOR = "additional validation issues were omitted";
+
+function sanitizeIssueText(value: string, maxLength: number): string {
+  // Strip control characters and line separators, collapse whitespace, then cap length.
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 1)}…` : cleaned;
+}
+
+function sanitizeIssue(issue: string): string {
+  return sanitizeIssueText(issue, MAX_ISSUE_LENGTH);
+}
+
+function formatIssuePath(path: string): string {
+  return sanitizeIssueText(path || "/", MAX_ISSUE_PATH_LENGTH);
+}
+
+function formatIssueMessage(message: string): string {
+  return sanitizeIssueText(message || "is invalid", MAX_ISSUE_MESSAGE_LENGTH);
+}
+
+function boundIssues(issues: readonly string[]): { issues: string[]; truncated: boolean } {
+  const sanitized = issues.map(sanitizeIssue);
+  if (sanitized.length <= MAX_VALIDATION_ISSUES) return { issues: sanitized, truncated: false };
+  const kept = sanitized.slice(0, MAX_VALIDATION_ISSUES - 1);
+  kept.push(TRUNCATION_INDICATOR);
+  return { issues: kept, truncated: true };
+}
+
 export class ScenarioValidationError extends Error {
-  constructor(readonly issues: string[]) {
+  readonly issues: string[];
+  readonly truncated: boolean;
+
+  constructor(issues: readonly string[]) {
+    const bounded = boundIssues(issues);
     super("Scenario definition is invalid.");
     this.name = "ScenarioValidationError";
+    this.issues = bounded.issues;
+    this.truncated = bounded.truncated;
   }
 }
 
@@ -235,5 +281,5 @@ function uniqueIds(items: readonly { id: string }[], label: string, issues: stri
 }
 
 function formatAjvErrors(errors: ErrorObject[] | null | undefined): string[] {
-  return (errors ?? []).slice(0, 50).map((error) => `${error.instancePath || "/"} ${error.message ?? "is invalid"}`);
+  return (errors ?? []).map((error) => `${formatIssuePath(error.instancePath)} ${formatIssueMessage(error.message ?? "is invalid")}`);
 }
