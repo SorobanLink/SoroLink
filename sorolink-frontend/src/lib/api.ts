@@ -99,6 +99,60 @@ export function getRun(runId: string, signal?: AbortSignal): Promise<RunReport> 
   return request(`/api/backend/api/v1/runs/${encodeURIComponent(runId)}`, { signal }, isRunReport);
 }
 
+export type RunHistoryStatusFilter = "passed" | "failed" | "cancelled";
+
+export interface RunHistoryQuery {
+  limit?: number;
+  cursor?: string | null;
+  status?: RunHistoryStatusFilter | null;
+  scenarioId?: string | null;
+}
+
+export interface RunHistoryPage {
+  items: RunReport[];
+  nextCursor: string | null;
+  previousCursor: string | null;
+  /** False when the backend has persistence disabled; absent means enabled. */
+  persistenceEnabled?: boolean;
+}
+
+export const DEFAULT_RUN_HISTORY_LIMIT = 20;
+export const MAX_RUN_HISTORY_LIMIT = 100;
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || isString(value);
+}
+
+function isRunHistoryPage(value: unknown): value is RunHistoryPage {
+  return isRecord(value)
+    && Array.isArray(value.items)
+    && value.items.every(isRunReport)
+    && isNullableString(value.nextCursor)
+    && isNullableString(value.previousCursor)
+    && (value.persistenceEnabled === undefined || typeof value.persistenceEnabled === "boolean");
+}
+
+export function buildRunHistoryUrl(query: RunHistoryQuery = {}): string {
+  const params = new URLSearchParams();
+  const rawLimit = query.limit ?? DEFAULT_RUN_HISTORY_LIMIT;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(Math.max(Math.trunc(rawLimit), 1), MAX_RUN_HISTORY_LIMIT)
+    : DEFAULT_RUN_HISTORY_LIMIT;
+  params.set("limit", String(limit));
+  if (query.cursor) params.set("cursor", query.cursor);
+  if (query.status) params.set("status", query.status);
+  if (query.scenarioId) params.set("scenarioId", query.scenarioId);
+  return `/api/backend/api/v1/runs?${params.toString()}`;
+}
+
+export function listRunHistory(query: RunHistoryQuery = {}, signal?: AbortSignal): Promise<RunHistoryPage> {
+  return request(buildRunHistoryUrl(query), { signal }, isRunHistoryPage);
+}
+
+export function isRunHistoryPersistenceEnabled(page: RunHistoryPage): boolean {
+  return page.persistenceEnabled !== false;
+}
+
 export function cancelRun(runId: string, signal?: AbortSignal): Promise<RunReport> {
   return request(`/api/backend/api/v1/runs/${encodeURIComponent(runId)}`, { method: "DELETE", signal }, isRunReport);
 }
@@ -181,7 +235,10 @@ function isStepResult(value: unknown): value is StepResult {
     && (value.ledger === undefined || isNonNegativeInteger(value.ledger))
     && (value.stellarTransactionCode === undefined || isString(value.stellarTransactionCode))
     && (value.stellarOperationCodes === undefined
-      || (Array.isArray(value.stellarOperationCodes) && value.stellarOperationCodes.every(isString)));
+      || (Array.isArray(value.stellarOperationCodes) && value.stellarOperationCodes.every(isString)))
+    && (value.startedAt === undefined || isString(value.startedAt))
+    && (value.completedAt === undefined || isString(value.completedAt))
+    && (value.durationMs === undefined || isNonNegativeInteger(value.durationMs));
 }
 
 function isAssertionResult(value: unknown): value is AssertionResult {
