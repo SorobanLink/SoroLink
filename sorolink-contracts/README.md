@@ -23,3 +23,9 @@ when an MVP scenario demonstrates a genuine on-chain requirement.
 
 Read the [Soroban fixture design gate](./DESIGN.md) before proposing contract
 code.
+
+Related designs:
+
+- [Soroban contract testing proposal](./PROPOSAL.md)
+- [WASM artifact handling](./WASM_ARTIFACTS.md)
+- [`contractState` assertion](./CONTRACT_STATE_ASSERTION.md)
