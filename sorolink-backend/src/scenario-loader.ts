@@ -7,6 +7,57 @@ import { SCENARIO_LIMITS, ScenarioValidationError, validateScenarioDefinition, v
 
 const extensions = new Set([".json", ".yaml", ".yml"]);
 
+export const MAX_SCENARIO_BATCH_SIZE = 10;
+
+export interface ScenarioBatchInput {
+  source: string;
+  format: "json" | "yaml";
+}
+
+export interface ScenarioBatchIssue {
+  path: string;
+  message: string;
+}
+
+export interface ScenarioBatchResult {
+  index: number;
+  valid: boolean;
+  scenario?: ValidatedScenario;
+  issues: ScenarioBatchIssue[];
+}
+
+function toStructuredIssues(error: unknown): ScenarioBatchIssue[] {
+  if (error instanceof ScenarioValidationError) {
+    return error.issues.map((issue) => ({ path: "", message: issue }));
+  }
+  return [{ path: "", message: error instanceof Error ? error.message : "unknown validation error" }];
+}
+
+/**
+ * Validate a bounded batch of scenario definitions without executing them.
+ * Each input is parsed and validated through the same path as single
+ * definitions; no ledger, gateway, or network calls are performed.
+ */
+export function validateScenarioDefinitionsBatch(inputs: ScenarioBatchInput[]): ScenarioBatchResult[] {
+  if (!Array.isArray(inputs)) {
+    throw new ScenarioValidationError(["batch must be an array of definitions"]);
+  }
+  if (inputs.length === 0) {
+    throw new ScenarioValidationError(["batch must contain at least one definition"]);
+  }
+  if (inputs.length > MAX_SCENARIO_BATCH_SIZE) {
+    throw new ScenarioValidationError([`batch exceeds maximum of ${MAX_SCENARIO_BATCH_SIZE} definitions`]);
+  }
+  return inputs.map((input, index) => {
+    try {
+      const scenario = parseScenario(input.source, input.format);
+      return { index, valid: true, scenario, issues: [] };
+    } catch (error) {
+      return { index, valid: false, issues: toStructuredIssues(error) };
+    }
+  });
+}
+
 export function parseScenario(source: string, format: "json" | "yaml"): ValidatedScenario {
   if (Buffer.byteLength(source, "utf8") > SCENARIO_LIMITS.definitionBytes) {
     throw new ScenarioValidationError([`definition exceeds ${SCENARIO_LIMITS.definitionBytes} bytes`]);
