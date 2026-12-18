@@ -393,6 +393,7 @@ function sanitizeRunReport(run: RunReport): RunReport {
         ...(run.error.failedStepId && { failedStepId: redactAccountMaterial(run.error.failedStepId) }),
         ...(run.error.stellarTransactionCode && { stellarTransactionCode: redactAccountMaterial(run.error.stellarTransactionCode) }),
         ...(run.error.stellarOperationCodes && { stellarOperationCodes: run.error.stellarOperationCodes.map(redactAccountMaterial) }),
+        ...(run.error.horizonStatus !== undefined && { horizonStatus: run.error.horizonStatus }),
       },
     }),
   };

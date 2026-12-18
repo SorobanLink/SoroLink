@@ -10,6 +10,7 @@ import { InMemoryRunStore } from "../src/run-store.js";
 import { createScenarioRegistry } from "../src/scenarios.js";
 import { completeScenario } from "./fixtures.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
+import { GatewayMetrics } from "../src/gateway-metrics.js";
 import type { ReadinessCheck } from "../src/app.js";
 
 const config: AppConfig = {
@@ -53,6 +54,7 @@ function createApp(options: {
   runLogger?: { info(fields: RunLifecycleLog): void };
   readinessChecks?: { horizon?: ReadinessCheck; database?: ReadinessCheck };
   horizonCircuit?: CircuitBreaker;
+  gatewayMetrics?: GatewayMetrics;
 } = {}) {
   const app = buildApp({
     config: options.config ?? config,
@@ -60,6 +62,7 @@ function createApp(options: {
     // Never hit the real Horizon from unit tests.
     readinessChecks: { horizon: async () => {}, ...options.readinessChecks },
     ...(options.horizonCircuit ? { horizonCircuit: options.horizonCircuit } : {}),
+    ...(options.gatewayMetrics ? { gatewayMetrics: options.gatewayMetrics } : {}),
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.runLogger ? { runLogger: options.runLogger } : {}),
   });
@@ -101,6 +104,12 @@ describe("SoroLink API", () => {
       'state="closed"',
       'state="open"',
       'state="half_open"',
+      'operation="friendbot_funding"',
+      'operation="friendbot_funding"',
+      'operation="horizon_read"',
+      'operation="horizon_read"',
+      'operation="transaction_submission"',
+      'operation="transaction_submission"',
     ]);
     expect(response.body).not.toContain("test-scenario");
     expect(response.body).not.toContain("account");
@@ -255,6 +264,20 @@ describe("SoroLink API", () => {
     now += 30_000;
     body = (await app.inject({ method: "GET", url: "/metrics" })).body;
     expect(body).toContain('sorolink_horizon_circuit_state{state="half_open"} 1');
+  });
+
+  it("exposes aggregate gateway timings in /metrics", async () => {
+    let now = 0;
+    const gatewayMetrics = new GatewayMetrics(() => now);
+    const app = createApp({ config: { ...config, metricsEnabled: true }, gatewayMetrics });
+    await gatewayMetrics.measure("horizon_read", async () => { now += 250; });
+    await gatewayMetrics.measure("horizon_read", async () => { now += 500; throw new Error("down"); }).catch(() => {});
+
+    const { body } = await app.inject({ method: "GET", url: "/metrics" });
+
+    expect(body).toContain('sorolink_gateway_operation_duration_seconds_sum{operation="horizon_read"} 0.75');
+    expect(body).toContain('sorolink_gateway_operation_duration_seconds_count{operation="horizon_read"} 2');
+    expect(body).toContain('sorolink_gateway_operation_duration_seconds_count{operation="transaction_submission"} 0');
   });
 
   it("fails closed for version history when published persistence is disabled", async () => {

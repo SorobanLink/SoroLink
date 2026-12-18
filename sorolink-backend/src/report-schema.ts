@@ -101,6 +101,7 @@ export const runReportSchemaV1 = {
         failedStepId: { type: "string" },
         stellarTransactionCode: { type: "string" },
         stellarOperationCodes: { type: "array", maxItems: 100, items: { type: "string" } },
+        horizonStatus: { type: "integer", minimum: 100, maximum: 599, description: "Raw Horizon HTTP status. Present only when code is HORIZON_RATE_LIMITED." },
       },
     },
   },

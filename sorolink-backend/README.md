@@ -81,7 +81,11 @@ account keys are never included in persisted reports.
 
 Process-local aggregate execution metrics are available at `GET /metrics` only
 when `METRICS_ENABLED=true`; the default is `false`. The endpoint reports active
-runs, terminal totals, rejected starts, and aggregate duration. It is not
+runs, terminal totals, rejected starts, and aggregate duration. It also reports
+call counts and total durations for three fixed upstream operation classes
+(`friendbot_funding`, `horizon_read`, and `transaction_submission`) in
+`sorolink_gateway_operation_duration_seconds`; each attempt is counted and retry
+backoff is excluded. It is not
 authenticated and exposes process-level operational data, so keep it on a
 private network or restrict it at the reverse proxy to trusted monitoring
 systems. Do not expose it publicly. Metrics reset when the process restarts and
@@ -105,7 +109,9 @@ validated before account generation or network access. See
 `../sorolink-docs/SCENARIOS.md` and `/openapi.json` for Schema v1 and API details.
 Run reports expose stable SoroLink `error.code` values for recognized Stellar
 failures while retaining raw protocol codes in `stellarTransactionCode` and
-`stellarOperationCodes`.
+`stellarOperationCodes`. When Horizon throttles a run, `error.code` is the
+retryable `HORIZON_RATE_LIMITED` and the raw HTTP status is available only in
+`error.horizonStatus`.
 
 Run the opt-in live smoke test only when real Testnet access is intended:
 

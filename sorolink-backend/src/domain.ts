@@ -108,6 +108,8 @@ export interface RunError {
   failedStepId?: string;
   stellarTransactionCode?: string;
   stellarOperationCodes?: string[];
+  /** Raw Horizon HTTP status. Present only when `code` is HORIZON_RATE_LIMITED. */
+  horizonStatus?: number;
 }
 
 export interface RunSummary {

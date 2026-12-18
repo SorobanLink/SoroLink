@@ -168,6 +168,7 @@ Errors must not expose secret keys, raw internal exceptions, or configuration.
 - `RUN_NOT_FOUND`
 - `RUN_NOT_COMPLETE`
 - `NETWORK_UNAVAILABLE`
+- `HORIZON_RATE_LIMITED`
 - `FRIENDBOT_UNAVAILABLE`
 - `TRANSACTION_FAILED`
 - `ASSERTION_FAILED`
@@ -334,6 +335,7 @@ If the run status is `failed`, an `error` object may be present:
 - **failedStepId** (string, optional): The step ID that caused the error.
 - **stellarTransactionCode** (string, optional): Stellar's transaction-level error code.
 - **stellarOperationCodes** (array, optional): Stellar's per-operation error codes.
+- **horizonStatus** (integer, optional): Raw Horizon HTTP status. Present only when `code` is `HORIZON_RATE_LIMITED`, which means Horizon throttled the run; wait before retrying.
 
 ### Decimal strings
 

@@ -17,6 +17,7 @@ import { PersistenceCoordinator } from "./persistence.js";
 import { ScenarioIntegrityError } from "./published-scenarios.js";
 import { IdempotencyStore } from "./idempotency-store.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
+import { GATEWAY_OPERATION_CLASSES, GatewayMetrics } from "./gateway-metrics.js";
 
 export type AppInstance = FastifyInstance & { runs: RunService; horizonCircuit: CircuitBreaker };
 
@@ -70,6 +71,8 @@ interface BuildAppOptions {
   clock?: () => number;
   /** Shared Horizon circuit breaker; one is created from config when omitted. */
   horizonCircuit?: CircuitBreaker;
+  /** Shared gateway timing aggregates; created when omitted. */
+  gatewayMetrics?: GatewayMetrics;
   /** Overrides for /ready dependency probes (used by tests to avoid real I/O). */
   readinessChecks?: { horizon?: ReadinessCheck; database?: ReadinessCheck };
 }
@@ -214,9 +217,11 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     ...(options.config.horizonCircuitCooldownMs !== undefined && { cooldownMs: options.config.horizonCircuitCooldownMs }),
     now: clock,
   });
+  const gatewayMetrics = options.gatewayMetrics ?? new GatewayMetrics();
   const ledger = options.ledger ?? new StellarTestnetGateway(options.config.horizonUrl, options.config.friendbotUrl, {
     fundingConcurrency: options.config.maxConcurrentFriendbotRequests,
     horizonCircuitBreaker: horizonCircuit,
+    metrics: gatewayMetrics,
   });
   const runs = new RunService(persistence.runStore ?? new InMemoryRunStore(options.config.maxStoredRuns, options.config.runRetentionMs, clock), ledger, {
     maxConcurrentRuns: options.config.maxConcurrentRuns, runTimeoutMs: options.config.runTimeoutMs, stepTimeoutMs: options.config.stepTimeoutMs,
@@ -249,6 +254,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
         "# TYPE sorolink_run_duration_seconds_count counter",
         `sorolink_run_duration_seconds_count ${metrics.runDuration.count}`,
         ...circuitMetrics(horizonCircuit),
+        ...gatewayTimingMetrics(gatewayMetrics),
         "",
       ].join("\n");
       return reply
@@ -561,6 +567,18 @@ function circuitMetrics(breaker: CircuitBreaker): string[] {
     "# HELP sorolink_horizon_circuit_rejected_calls_total Horizon calls fast-failed with CIRCUIT_OPEN.",
     "# TYPE sorolink_horizon_circuit_rejected_calls_total counter",
     `sorolink_horizon_circuit_rejected_calls_total ${snapshot.rejectedCalls}`,
+  ];
+}
+
+function gatewayTimingMetrics(metrics: GatewayMetrics): string[] {
+  const snapshot = metrics.snapshot();
+  return [
+    "# HELP sorolink_gateway_operation_duration_seconds Duration of upstream gateway calls by fixed operation class, excluding retry backoff.",
+    "# TYPE sorolink_gateway_operation_duration_seconds summary",
+    ...GATEWAY_OPERATION_CLASSES.flatMap((operation) => [
+      `sorolink_gateway_operation_duration_seconds_sum{operation="${operation}"} ${snapshot[operation].totalMilliseconds / 1_000}`,
+      `sorolink_gateway_operation_duration_seconds_count{operation="${operation}"} ${snapshot[operation].count}`,
+    ]),
   ];
 }
 
