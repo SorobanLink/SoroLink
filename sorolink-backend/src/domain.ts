@@ -1,4 +1,5 @@
-export type RunStatus = "requested" | "validating" | "running" | "passed" | "failed" | "cancelled";
+export const RUN_STATUSES = ["requested", "validating", "running", "passed", "failed", "cancelled"] as const;
+export type RunStatus = (typeof RUN_STATUSES)[number];
 export type StepStatus = "passed" | "failed";
 
 export interface ScenarioSummary {

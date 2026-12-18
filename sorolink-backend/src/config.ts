@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 export interface AppConfig {
   host: string;
   port: number;
@@ -35,6 +37,13 @@ export interface AppConfig {
   horizonCircuitCooldownMs?: number;
   /** Timeout for each dependency probe performed by GET /ready. Default 3 s. */
   readinessTimeoutMs?: number;
+  /**
+   * Proxy addresses, CIDR ranges, or named ranges whose X-Forwarded-For header
+   * may set the client address. Unset trusts no forwarding headers.
+   */
+  trustedProxies?: string[];
+  /** HMAC key for run-export cursors. A random per-process key is used when unset. */
+  exportCursorSecret?: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -67,6 +76,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error("RUN_PERSISTENCE_ENABLED=true requires PERSISTENCE_MODE=published");
   }
 
+  const trustedProxies = trustedProxiesEnv(env);
+  const exportCursorSecret = env.EXPORT_CURSOR_SECRET;
+  if (exportCursorSecret && exportCursorSecret.length < 32) {
+    throw new Error("EXPORT_CURSOR_SECRET must be at least 32 characters");
+  }
+
   return {
     host: env.HOST ?? "127.0.0.1",
     port,
@@ -95,7 +110,32 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     readinessTimeoutMs: integerEnv(env, "READINESS_TIMEOUT_MS", 3_000, 100, 30_000),
     ...(env.DATABASE_URL && { databaseUrl: env.DATABASE_URL }),
     ...(env.SCENARIO_DIRECTORY && { scenarioDirectory: env.SCENARIO_DIRECTORY }),
+    ...(trustedProxies && { trustedProxies }),
+    ...(exportCursorSecret && { exportCursorSecret }),
   };
+}
+
+/** Address ranges named by Fastify's proxy matcher. */
+const NAMED_PROXY_RANGES = new Set(["loopback", "linklocal", "uniquelocal"]);
+
+function trustedProxiesEnv(env: NodeJS.ProcessEnv): string[] | undefined {
+  const value = env.TRUSTED_PROXIES?.trim();
+  if (!value) return undefined;
+  const entries = value.split(",").map((entry) => entry.trim());
+  if (!entries.every(isProxyRange)) {
+    throw new Error("TRUSTED_PROXIES must be a comma-separated list of IP addresses, CIDR ranges, loopback, linklocal, or uniquelocal");
+  }
+  return entries;
+}
+
+function isProxyRange(entry: string): boolean {
+  if (NAMED_PROXY_RANGES.has(entry)) return true;
+  const [address = "", prefix, ...rest] = entry.split("/");
+  const family = isIP(address);
+  if (family === 0 || rest.length > 0) return false;
+  if (prefix === undefined) return true;
+  // A /0 range would trust every peer, which makes forwarding headers spoofable.
+  return /^[1-9][0-9]{0,2}$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128);
 }
 
 function booleanEnv(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean {

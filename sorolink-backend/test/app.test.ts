@@ -587,6 +587,42 @@ describe("SoroLink API", () => {
     expect(limited.headers["retry-after"]).toBeTruthy();
   });
 
+  describe("trusted proxy handling", () => {
+    const limitedConfig: AppConfig = { ...config, rateLimitMax: 1 };
+    const request = (app: AppInstance, remoteAddress: string, forwardedFor: string) => app.inject({
+      method: "GET", url: "/openapi.json", remoteAddress, headers: { "x-forwarded-for": forwardedFor },
+    });
+
+    it("ignores forwarding headers by default", async () => {
+      const app = createApp({ config: limitedConfig });
+      expect((await request(app, "10.0.0.1", "198.51.100.1")).statusCode).toBe(200);
+      // A new spoofed address must not yield a fresh quota.
+      expect((await request(app, "10.0.0.1", "198.51.100.2")).statusCode).toBe(429);
+      // A different peer keeps its own quota whatever it claims.
+      expect((await request(app, "10.0.0.2", "198.51.100.1")).statusCode).toBe(200);
+    });
+
+    it("limits by forwarded client address behind a trusted proxy", async () => {
+      const app = createApp({ config: { ...limitedConfig, trustedProxies: ["10.0.0.0/8"] } });
+      expect((await request(app, "10.0.0.1", "198.51.100.1")).statusCode).toBe(200);
+      expect((await request(app, "10.0.0.1", "198.51.100.2")).statusCode).toBe(200);
+      // The same client through another trusted proxy shares one quota.
+      expect((await request(app, "10.0.0.2", "198.51.100.1")).statusCode).toBe(429);
+    });
+
+    it("ignores forwarding headers from peers that are not trusted proxies", async () => {
+      const app = createApp({ config: { ...limitedConfig, trustedProxies: ["10.0.0.0/8"] } });
+      expect((await request(app, "203.0.113.9", "198.51.100.1")).statusCode).toBe(200);
+      expect((await request(app, "203.0.113.9", "198.51.100.2")).statusCode).toBe(429);
+    });
+
+    it("ignores addresses a client prepends before the trusted proxy's entry", async () => {
+      const app = createApp({ config: { ...limitedConfig, trustedProxies: ["10.0.0.0/8"] } });
+      expect((await request(app, "10.0.0.1", "192.0.2.1, 198.51.100.1")).statusCode).toBe(200);
+      expect((await request(app, "10.0.0.1", "192.0.2.2, 198.51.100.1")).statusCode).toBe(429);
+    });
+  });
+
   // ── Issue #76: run retention metadata ────────────────────────────────────
   describe("run retention metadata", () => {
     it("does not claim a terminal expiresAt while a run is still active", async () => {

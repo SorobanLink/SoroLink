@@ -328,6 +328,8 @@ starts; restart it after changing them.
 | `RATE_LIMIT_MAX` | `120` | Requests per window; integer, `1`-`10000` | Per-IP fixed-window limit for requests other than run creation. All modes. |
 | `RUN_RATE_LIMIT_MAX` | `10` | Requests per window; integer, `1`-`1000` | Per-IP fixed-window limit for run-creation endpoints. All modes. |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Milliseconds; integer, `1000`-`3600000` | Shared fixed-window duration for both rate limits. All modes. |
+| `TRUSTED_PROXIES` | Unset | Comma-separated IPs, CIDR ranges (not `/0`), `loopback`, `linklocal`, or `uniquelocal` | Proxies whose `X-Forwarded-For` header may set the client IP used for rate limits. Unset ignores forwarding headers. See [RATE_LIMITING.md](sorolink-docs/RATE_LIMITING.md#client-address-and-trusted-proxies). All modes. |
+| `EXPORT_CURSOR_SECRET` | Random per process | String of at least 32 characters | Signs run-export resume cursors. Set the same value on every replica to keep cursors valid across restarts and instances. Used only with persistent run history. |
 | `BODY_LIMIT_BYTES` | `16384` | Bytes; integer, `1024`-`1048576` | Maximum request-body size. All modes. |
 | `SCENARIO_DIRECTORY` | Unset | Directory path; not validated | Optional directory of additional bounded JSON/YAML scenarios, loaded at startup. All modes. |
 | `PERSISTENCE_MODE` | `disabled` | `disabled` or `published` | `published` enables the PostgreSQL scenario catalogue and requires `DATABASE_URL`; startup fails if migrations are not current. |

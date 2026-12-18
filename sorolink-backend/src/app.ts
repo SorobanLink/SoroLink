@@ -2,13 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type { AppConfig } from "./config.js";
-import type { LedgerGateway, RunReport, ValidatedScenario } from "./domain.js";
+import { RUN_STATUSES, type LedgerGateway, type RunReport, type RunStatus, type ValidatedScenario } from "./domain.js";
 import { RunCapacityError, RunAlreadyTerminalError, RunNotFoundError } from "./errors.js";
 import { DatabaseUnavailableError } from "./database.js";
 import { openApiDocument } from "./openapi.js";
 import { FixedWindowRateLimiter } from "./rate-limiter.js";
 import { RunService, type RunLifecycleLogger } from "./run-service.js";
-import { InMemoryRunStore, type RunExportRow } from "./run-store.js";
+import { csvRunExport, EXPORT_CURSOR_MAX_LENGTH, ExportCursorCodec, jsonRunExport, type RowCursor } from "./run-export.js";
+import { InMemoryRunStore, type RunExportPosition } from "./run-store.js";
 import { parseScenario, prepareScenario, parseScenarioSchemaOnly, prepareScenarioSchemaOnly, canonicalJson } from "./scenario-loader.js";
 import { scenarioSchemaV1, ScenarioValidationError, semverVersion } from "./scenario-schema.js";
 import { createScenarioRegistry } from "./scenarios.js";
@@ -132,7 +133,12 @@ const exportQuerySchema = {
 const runExportQuerySchema = {
   type: "object",
   additionalProperties: false,
-  properties: { format: { type: "string", enum: ["json", "csv"], default: "json" } },
+  properties: {
+    format: { type: "string", enum: ["json", "csv"], default: "json" },
+    status: { type: "string", enum: RUN_STATUSES },
+    includeCursor: { type: "string", enum: ["true", "false"] },
+    cursor: { type: "string", minLength: 1, maxLength: EXPORT_CURSOR_MAX_LENGTH },
+  },
 } as const;
 
 const validateQuerySchema = {
@@ -163,6 +169,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     requestIdLogLabel: "requestId",
     genReqId: (request) => incomingRequestId(request.headers["x-request-id"]) ?? randomUUID(),
     bodyLimit: options.config.bodyLimitBytes,
+    // X-Forwarded-For only influences request.ip when the peer is a configured proxy.
+    trustProxy: options.config.trustedProxies?.length ? options.config.trustedProxies : false,
     ajv: { customOptions: { removeAdditional: false } },
   });
   app.addHook("onRequest", async (request, reply) => {
@@ -181,6 +189,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   app.addHook("onReady", async () => persistence.initialize());
   app.addHook("onClose", async () => persistence.close());
   const limiter = new FixedWindowRateLimiter(options.config.rateLimitWindowMs);
+  const exportCursors = new ExportCursorCodec(options.config.runRetentionMs, options.config.exportCursorSecret, clock);
 
   // Idempotency store shared across both run-creation endpoints (issue #72).
   // RunService.start returns Promise<RunReport>, so T = RunReport.
@@ -439,7 +448,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
 
   // ── Issue #41: bulk run export (CSV/JSON) ───────────────────────────────────
-  app.get<{ Querystring: { format?: "json" | "csv" } }>("/api/v1/runs/export", { schema: { querystring: runExportQuerySchema } }, async (request, reply) => {
+  app.get<{ Querystring: { format?: "json" | "csv"; status?: RunStatus; includeCursor?: "true" | "false"; cursor?: string } }>("/api/v1/runs/export", { schema: { querystring: runExportQuerySchema } }, async (request, reply) => {
     if (!persistence.runStore) {
       return reply.code(501).send(apiError(
         "PERSISTENCE_REQUIRED",
@@ -447,15 +456,32 @@ export function buildApp(options: BuildAppOptions): AppInstance {
         request.id,
       ));
     }
-    const format = request.query.format ?? "json";
+    const { format = "json", status, cursor } = request.query;
+    let after: RunExportPosition | undefined;
+    if (cursor !== undefined) {
+      const decoded = exportCursors.decode(cursor, status);
+      if (!decoded.ok) {
+        if (decoded.reason === "expired") return reply.code(410).send(apiError("EXPORT_CURSOR_EXPIRED", "The export cursor has expired. Restart the export without a cursor.", request.id));
+        return reply.code(400).send(apiError(
+          "INVALID_EXPORT_CURSOR",
+          decoded.reason === "status-mismatch" ? "The export cursor was issued for a different status filter." : "The export cursor is invalid.",
+          request.id,
+        ));
+      }
+      after = decoded.position;
+    }
+    const rows = persistence.runStore.exportRows({ ...(status && { status }), ...(after && { after }) });
+    const rowCursor: RowCursor | undefined = request.query.includeCursor === "true"
+      ? (row) => exportCursors.encode(row.position, status)
+      : undefined;
     reply.header("content-disposition", `attachment; filename=sorolink-runs.${format}`);
     if (format === "csv") {
       reply.type("text/csv; charset=utf-8");
-      const stream = Readable.from(csvRunExport(persistence.runStore.exportRows()));
+      const stream = Readable.from(csvRunExport(rows, rowCursor));
       return reply.send(stream);
     }
     reply.type("application/json; charset=utf-8");
-    const stream = Readable.from(jsonRunExport(persistence.runStore.exportRows()));
+    const stream = Readable.from(jsonRunExport(rows, rowCursor));
     return reply.send(stream);
   });
 
@@ -681,37 +707,6 @@ function withRetentionMetadata<T extends RunReport>(run: T, retentionMs: number)
   if ((run.status !== "passed" && run.status !== "failed" && run.status !== "cancelled") || !run.completedAt) return run;
   const expiresAt = new Date(Date.parse(run.completedAt) + retentionMs).toISOString();
   return { ...run, expiresAt };
-}
-
-async function* jsonRunExport(rows: AsyncIterable<RunExportRow>): AsyncGenerator<string> {
-  yield "[";
-  let first = true;
-  for await (const row of rows) {
-    if (!first) yield ",";
-    yield JSON.stringify(row.report);
-    first = false;
-  }
-  yield "]";
-}
-
-async function* csvRunExport(rows: AsyncIterable<RunExportRow>): AsyncGenerator<string> {
-  yield "runId,scenarioId,status,createdAt,completedAt,durationMs\r\n";
-  for await (const row of rows) {
-    const values = [
-      row.runId,
-      row.scenarioId,
-      row.status,
-      row.createdAt,
-      row.completedAt ?? "",
-      String(row.durationMs),
-    ];
-    yield `${values.map(csvField).join(",")}\r\n`;
-  }
-}
-
-function csvField(value: string): string {
-  if (!/[",\r\n]/.test(value)) return value;
-  return `"${value.replace(/"/g, '""')}"`;
 }
 
 // ── Issue #77: unsupported content type ────────────────────────────────────

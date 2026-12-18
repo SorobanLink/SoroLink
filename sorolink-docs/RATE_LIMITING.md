@@ -33,6 +33,34 @@ the client's perspective is `RATE_LIMIT_MAX × number-of-replicas`.
 For shared-state enforcement across replicas, configure `RATE_LIMIT_STORE=redis`
 and set `REDIS_URL` (see `.env.example`).
 
+## Client address and trusted proxies
+
+By default the client IP is the address of the direct network connection, and
+`X-Forwarded-For` is ignored. Any client can send that header, so trusting it
+unconditionally would let callers evade the limits.
+
+Behind a reverse proxy or load balancer, every request then appears to come from
+the proxy and all clients share one quota. Set `TRUSTED_PROXIES` to the proxy
+addresses to limit by the forwarded client address instead:
+
+```dotenv
+TRUSTED_PROXIES=10.0.0.0/8,203.0.113.7
+```
+
+The value is a comma-separated list of IP addresses, CIDR ranges, or the named
+ranges `loopback`, `linklocal`, and `uniquelocal` (private networks). Invalid
+entries and ranges that match every address (`/0`) stop the backend at startup.
+
+`X-Forwarded-For` is used only when the connection comes from a listed address.
+It is read from right to left, and the first address that is not a trusted proxy
+is the client, so entries prepended by the client are ignored. List every proxy
+in the chain, and only proxies you control: clients that connect directly from a
+listed address can choose their own rate-limit identity. Each proxy must append
+to or overwrite `X-Forwarded-For`.
+
+The bundled dashboard proxy does not send `X-Forwarded-For`, so dashboard users
+share the quota of the dashboard server's address.
+
 ## 429 response format
 
 When a limit is exceeded the backend responds with:

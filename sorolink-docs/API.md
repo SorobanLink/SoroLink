@@ -138,12 +138,49 @@ returns `409`.
 
 ### `GET /api/v1/runs/export?format=json|csv`
 
-Streams all retained reports from persistent run history. The `format` query is
+Streams retained reports from persistent run history, oldest first. The `format` query is
 optional and defaults to `json`. JSON is an array of complete run reports. CSV
 has the columns `runId`, `scenarioId`, `status`, `createdAt`, `completedAt`,
 and `durationMs`. Expired reports are omitted according to `RUN_RETENTION_MS`.
 This endpoint requires `RUN_PERSISTENCE_ENABLED=true` with
 `PERSISTENCE_MODE=published`; otherwise it returns `501 PERSISTENCE_REQUIRED`.
+
+| Query | Values | Effect |
+| --- | --- | --- |
+| `format` | `json` (default), `csv` | Output format. |
+| `status` | `requested`, `validating`, `running`, `passed`, `failed`, `cancelled` | Export only runs with this status. Omit for every status. |
+| `includeCursor` | `true`, `false` (default) | Add an `exportCursor` to every JSON item, or as a final CSV column. |
+| `cursor` | An `exportCursor` value | Resume after the row that carried it. |
+
+Unknown parameters or values return `400 INVALID_REQUEST`.
+
+In CSV, a text cell that spreadsheet software could evaluate as a formula is
+prefixed with an apostrophe (`'`). This covers text starting with `=`, `+`, `-`,
+or `@`, with or without leading whitespace, and text starting with a tab or line
+break. Timestamps, `durationMs`, and JSON exports are never prefixed.
+
+#### Resuming an interrupted export
+
+1. Request the export with `includeCursor=true`.
+2. If the download is interrupted, discard any incomplete last row and take the
+   `exportCursor` of the last complete one.
+3. Repeat the request with `cursor=<exportCursor>` and the same `status`. Pass
+   `includeCursor=true` again if the resumed download should also be resumable.
+
+The resumed response contains only the rows after the cursor, and is a complete
+JSON array or a CSV with its own header row. Rows are ordered by creation time
+and then run ID, so already received rows are not repeated. Reports that expire
+before the resumed request are omitted, and runs created since then are included.
+The `status` filter uses each run's status when it is read.
+
+Cursors are opaque and signed; do not construct or modify them. Each one expires
+`RUN_RETENTION_MS` after it is issued. Set `EXPORT_CURSOR_SECRET` to keep
+cursors valid across restarts and backend replicas; otherwise they work only in
+the process that issued them.
+
+- `400 INVALID_EXPORT_CURSOR`: the cursor is malformed, modified, signed with
+  another key, or was issued for a different `status`.
+- `410 EXPORT_CURSOR_EXPIRED`: restart the export without a cursor.
 
 ## Error envelope
 
@@ -176,6 +213,8 @@ Errors must not expose secret keys, raw internal exceptions, or configuration.
 - `SCENARIO_VERSION_MISMATCH`
 - `IDEMPOTENCY_CONFLICT`
 - `IDEMPOTENCY_CAPACITY`
+- `INVALID_EXPORT_CURSOR`
+- `EXPORT_CURSOR_EXPIRED`
 - `INTERNAL_ERROR`
 
 ## Report field reference

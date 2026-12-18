@@ -44,7 +44,8 @@ report is evicted before an active report. If all stored reports are active,
 new runs are rejected with `RUNNER_AT_CAPACITY`. Run-creation requests have a
 separate fixed-window per-IP limit (`RUN_RATE_LIMIT_MAX`, 10 by default); the
 window is configured by `RATE_LIMIT_WINDOW_MS` (60 seconds by default).
-Rate-limited responses return HTTP 429 and include `Retry-After`.
+Rate-limited responses return HTTP 429 and include `Retry-After`. Forwarding
+headers are ignored unless the connecting proxy is listed in `TRUSTED_PROXIES`.
 
 ## Initial endpoints
 
@@ -59,7 +60,7 @@ Rate-limited responses return HTTP 429 and include `Retry-After`.
 - `POST /api/v1/scenarios/validate`
 - `POST /api/v1/runs`
 - `POST /api/v1/runs/definitions`
-- `GET /api/v1/runs/export?format=json|csv` (requires persistent run history)
+- `GET /api/v1/runs/export?format=json|csv` (requires persistent run history; supports `status`, `includeCursor`, and `cursor`)
 - `GET /api/v1/runs/:runId`
 - `GET /api/v1/runs/:runId/report`
 - `GET /openapi.json`

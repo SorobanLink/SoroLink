@@ -1,5 +1,7 @@
 import { scenarioSchemaV1, semverVersion } from "./scenario-schema.js";
 import { runReportSchemaV1 } from "./report-schema.js";
+import { RUN_STATUSES } from "./domain.js";
+import { EXPORT_CURSOR_MAX_LENGTH } from "./run-export.js";
 
 const runRequestSchema = {
   type: "object",
@@ -87,11 +89,23 @@ export function openApiDocument() {
       "/api/v1/runs/export": {
         get: {
           operationId: "exportRuns",
-          description: "Streams all retained persistent run reports. JSON returns the full reports; CSV returns runId, scenarioId, status, createdAt, completedAt, and durationMs.",
-          parameters: [{ name: "format", in: "query", required: false, schema: { type: "string", enum: ["json", "csv"], default: "json" } }],
+          description: [
+            "Streams retained persistent run reports, oldest first. JSON returns the full reports; CSV returns runId, scenarioId, status, createdAt, completedAt, and durationMs.",
+            "CSV text cells that spreadsheet software could evaluate as formulas are prefixed with an apostrophe.",
+            "With includeCursor=true, every JSON item and CSV row also carries an opaque exportCursor.",
+            "To resume an interrupted export, pass the exportCursor of the last complete row as cursor with the same status filter.",
+            "Cursors expire RUN_RETENTION_MS after they are issued and, unless EXPORT_CURSOR_SECRET is configured, when the server restarts.",
+          ].join(" "),
+          parameters: [
+            { name: "format", in: "query", required: false, schema: { type: "string", enum: ["json", "csv"], default: "json" } },
+            { name: "status", in: "query", required: false, description: "Export only runs with this status. Omit to export every status.", schema: { type: "string", enum: RUN_STATUSES } },
+            { name: "includeCursor", in: "query", required: false, description: "Add an exportCursor to every JSON item or CSV row.", schema: { type: "string", enum: ["true", "false"], default: "false" } },
+            { name: "cursor", in: "query", required: false, description: "Resume after the row that carried this exportCursor.", schema: { type: "string", minLength: 1, maxLength: EXPORT_CURSOR_MAX_LENGTH } },
+          ],
           responses: {
-            "200": { description: "Streamed run export", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/RunReport" } } }, "text/csv": { schema: { type: "string" } } } },
-            "400": { description: "Invalid export format", ...apiErrorContent },
+            "200": { description: "Streamed run export", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/RunExportItem" } } }, "text/csv": { schema: { type: "string" } } } },
+            "400": { description: "INVALID_REQUEST — invalid format, status, or includeCursor, or unknown query parameter; or INVALID_EXPORT_CURSOR — malformed or tampered cursor, or one issued for a different status filter", ...apiErrorContent },
+            "410": { description: "EXPORT_CURSOR_EXPIRED — restart the export without a cursor", ...apiErrorContent },
             "501": { description: "Persistent run history is not enabled", ...apiErrorContent },
           },
         },
@@ -237,6 +251,12 @@ export function openApiDocument() {
         },
         CataloguedRunRequest: runRequestSchema,
         RunReport: runReportSchemaV1,
+        RunExportItem: {
+          ...runReportSchemaV1,
+          $id: "https://sorolink.dev/schemas/run-export-item-v1.json",
+          description: "Run report, plus an exportCursor when the export was requested with includeCursor=true.",
+          properties: { ...runReportSchemaV1.properties, exportCursor: { type: "string", maxLength: EXPORT_CURSOR_MAX_LENGTH } },
+        },
         StellarErrorCode: {
           type: "string",
           description: "Stable SoroLink error code. Raw Stellar protocol result codes remain available in stellarTransactionCode and stellarOperationCodes.",

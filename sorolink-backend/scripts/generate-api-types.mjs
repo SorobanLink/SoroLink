@@ -28,7 +28,7 @@ export interface ApiOperations {
   listRuns: { query: { limit?: number; offset?: number }; response: { items: RunReport[]; limit: number; offset: number; nextOffset?: number } };
   /** Issue #72 — Idempotency-Key header deduplicates within the retention window. */
   startDefinitionRun: { body: ScenarioDefinition | string; headers?: { "idempotency-key"?: string }; response: RunReport };
-  exportRuns: { query: { format?: "json" | "csv" }; response: RunReport[] | string };
+  exportRuns: { query: { format?: "json" | "csv"; status?: RunReport["status"]; includeCursor?: "true" | "false"; cursor?: string }; response: Array<RunReport & { exportCursor?: string }> | string };
   getRun: { params: { runId: string }; response: RunReport };
   cancelRun: { params: { runId: string }; response: RunReport };
   downloadRunReport: { params: { runId: string }; response: RunReport };

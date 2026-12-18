@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { RunReport } from "./domain.js";
+import type { RunReport, RunStatus } from "./domain.js";
 import { OptimisticConcurrencyError, RunCapacityError } from "./errors.js";
 import type { PoolClient, QueryResultRow } from "pg";
 import type { Database } from "./database.js";
@@ -18,6 +18,21 @@ export interface RunStore {
   list(limit: number, offset: number): RunPage | Promise<RunPage>;
 }
 
+/** A row's place in the export's stable (created_at, run_id) ordering. */
+export interface RunExportPosition {
+  /** Database timestamp text, kept verbatim so no precision is lost. */
+  createdAt: string;
+  runId: string;
+}
+
+export interface RunExportOptions {
+  batchSize?: number;
+  /** Only export runs whose status matches when their batch is read. */
+  status?: RunStatus;
+  /** Resume strictly after this row. */
+  after?: RunExportPosition;
+}
+
 export interface RunExportRow {
   runId: string;
   scenarioId: string;
@@ -26,6 +41,7 @@ export interface RunExportRow {
   completedAt?: string;
   durationMs: number;
   report: RunReport;
+  position: RunExportPosition;
 }
 
 export class InMemoryRunStore implements RunStore {
@@ -206,10 +222,9 @@ export class PostgresRunStore implements RunStore {
     return structuredClone(updated);
   }
 
-  async *exportRows(batchSize = 500): AsyncGenerator<RunExportRow> {
-    const pageSize = Math.max(1, Math.min(5_000, Math.trunc(batchSize)));
-    let lastCreatedAt: string | undefined;
-    let lastRunId: string | undefined;
+  async *exportRows(options: RunExportOptions = {}): AsyncGenerator<RunExportRow> {
+    const pageSize = Math.max(1, Math.min(5_000, Math.trunc(options.batchSize ?? 500)));
+    let last = options.after;
     for (;;) {
       const result = await this.database.query<PersistedRunRow>(
         `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
@@ -220,14 +235,17 @@ export class PostgresRunStore implements RunStore {
         WHERE scenario_id IS NOT NULL
           AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($1 * interval '1 millisecond'))
           AND (($2::timestamptz IS NULL) OR (created_at, run_id) > ($2::timestamptz, $3::uuid))
+          AND ($5::text IS NULL OR status = $5::text)
         ORDER BY created_at ASC, run_id ASC
         LIMIT $4`,
-        [this.retentionMs, lastCreatedAt ?? null, lastRunId ?? null, pageSize],
+        [this.retentionMs, last?.createdAt ?? null, last?.runId ?? null, pageSize, options.status ?? null],
       );
       if (result.rows.length === 0) return;
       for (const row of result.rows) {
         const report = reportFromRow(row);
         const durationMs = Number(row.duration_ms ?? report.summary.totalDurationMs ?? 0);
+        const position: RunExportPosition = { createdAt: row.created_at_cursor, runId: row.run_id };
+        last = position;
         yield {
           runId: report.id,
           scenarioId: report.scenarioId,
@@ -236,9 +254,8 @@ export class PostgresRunStore implements RunStore {
           ...(report.completedAt && { completedAt: report.completedAt }),
           durationMs,
           report,
+          position,
         };
-        lastCreatedAt = row.created_at_cursor;
-        lastRunId = row.run_id;
       }
       if (result.rows.length < pageSize) return;
     }
