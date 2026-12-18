@@ -23,3 +23,9 @@ when an MVP scenario demonstrates a genuine on-chain requirement.
 
 Read the [Soroban fixture design gate](./DESIGN.md) before proposing contract
 code.
+
+Detailed designs, all awaiting maintainer review:
+
+- [Token contract invocation](./TOKEN_INVOCATION_DESIGN.md)
+- [`eventEmitted` assertion](./EVENT_ASSERTION_DESIGN.md)
+- [`deployContract` step](./DEPLOY_CONTRACT_DESIGN.md)

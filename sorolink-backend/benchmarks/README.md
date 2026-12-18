@@ -41,14 +41,15 @@ not every allowed `MAX_STORED_RUNS` configuration (which can reach 10,000).
   consumes target a survivor; create inserts a new report.
 - Eviction heavy: no entries are expired. The first terminal run lies after
   floor(90% of initial size) active runs. Large create evicts that terminal run;
-  large consume inserts a new key and evicts the oldest bucket. Small rows are
+  large consume offers a new key at capacity, which the limiter denies without
+  evicting a bucket. Small rows are
   the same input mix with spare capacity, providing a no-eviction baseline.
   Get/update on this mix measure scans/clones only, since they cannot evict.
 
 The seed selects live target positions deterministically for each sample.
 Insertion order, payloads, and expiration counts are fixed. Reports contain
 one synthetic step and one assertion with decimal-string amounts. Results do
-not extrapolate to large reports, misses, denied consumes, active-only capacity
+not extrapolate to large reports, misses, over-limit consumes, active-only capacity
 errors, concurrent requests, PostgreSQL, GC pauses under sustained traffic,
 or end-to-end request latency. Setup allocates and scans too, so its allocations
 can affect GC during a timed call despite setup time being excluded.
@@ -57,14 +58,55 @@ Output gives median, nearest-rank p95, and minimum microseconds per operation,
 plus Node/V8, OS, architecture, CPU, seed, sample count, and warmups. Single-call
 timings include timer/dispatch overhead, and 20 samples give only a rough tail
 estimate. Repeat on an idle machine; compare distributions and repeated seeds,
-not a single outlier. Never use wall-clock pass/fail thresholds in normal CI.
+not a single outlier. `npm run check` stays free of wall-clock thresholds; only
+the dedicated CI job below applies one.
+
+## CI regression check
+
+On every pull request the `Backend benchmark` job in
+`.github/workflows/ci.yml` runs the harness with seed 834 and 20 samples, then
+compares the result with [baseline.json](baseline.json):
+
+```sh
+npm run --silent bench:stores -- 834 20 > current.json
+npm run --silent bench:compare -- benchmarks/baseline.json current.json
+```
+
+For each operation the script adds up the row medians, giving the typical time
+to run that operation's workload matrix once. The job fails if any of the four
+totals exceeds its baseline by more than 20%. Single rows are listed for
+diagnosis but are not gated, because the smallest take only a few microseconds
+and vary too much. The `Benchmark comment` workflow posts the table on the pull
+request; it is separate so that it also works for forks, whose own workflow
+runs cannot write comments.
+
+Hosted runners vary. If a change cannot plausibly affect these stores, re-run
+the job before investigating.
+
+### Updating the baseline
+
+The baseline never updates itself. Change it only for an intentional
+performance change, a change to the benchmark matrix, or a new runner image:
+
+1. Download the `benchmark-results` artifact from the pull request's CI run.
+   Use CI results, not local ones, so that the hardware matches.
+2. Replace `benchmarks/baseline.json` with the artifact's `current.json`.
+3. Commit it in the same pull request and explain the change in the description.
+
+The initial baseline is a copy of [local-834.json](local-834.json), the only
+recorded measurement at the time. It comes from a laptop that is probably slower
+than the hosted runners and predates the limiter denying new keys at capacity,
+so it can hide regressions. Replace it using the steps above after the first CI
+run; until then the comment warns that the environments differ.
 
 ## Recorded results
 
 Measured on 2026-10-18 against checkout `a3c2b0623f6d769efcfde4f285acf8689a42f02b`.
 Compared with the issue's `833d9e6` baseline, the current run-store module adds
 PostgreSQL persistence; the in-memory implementation and rate limiter are
-unchanged. This benchmark measures only those in-memory classes.
+unchanged. This benchmark measures only those in-memory classes. The limiter has
+since changed to deny new keys at capacity, so the large consume eviction rows
+below describe the earlier evicting behavior.
 
 Raw results: [seed 833](local-833.json), [seed 834](local-834.json).
 These are local development measurements on a shared Windows host, with some
@@ -105,7 +147,7 @@ nor do they establish that a different expiration structure is faster. No
 production optimization is recommended on these two short runs alone. Any
 candidate should preserve expiry boundaries and eviction order and be measured
 with this matrix before adoption. Small limiter timings vary substantially
-between runs, illustrating why these numbers should not become CI thresholds.
+between runs, illustrating why single rows are not gated in CI.
 
 Validation: all 24 fixture cases passed as part of the backend unit/API run
 (156 passed, 4 skipped; database suites excluded). Both `npm run check` and
