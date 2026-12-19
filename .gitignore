@@ -1,3 +1,4 @@
 .repo-history-backups/
 .claude/
 
+node_modules
