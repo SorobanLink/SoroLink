@@ -59,7 +59,7 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "amount", "price"], properties: { id, type: { const: "manageSellOffer" }, account: id, sellingAsset: id, buyingAsset: id, amount: positiveAmount, price: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
-        { type: "object", additionalProperties: false, required: ["id", "type", "account"], properties: { id, type: { const: "createAccount" }, account: id } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "startingBalance"], properties: { id, type: { const: "createAccount" }, from: id, to: id, startingBalance: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "sponsor", "sponsored"], properties: { id, type: { const: "beginSponsoringFutureReserves" }, sponsor: id, sponsored: id } },
         { type: "object", additionalProperties: false, required: ["id", "type", "sponsored"], properties: { id, type: { const: "endSponsoringFutureReserves" }, sponsored: id } },
         { type: "object", additionalProperties: false, required: ["id", "type", "sponsor", "sponsored"], properties: { id, type: { const: "revokeSponsorship" }, sponsor: id, sponsored: id } },
@@ -150,6 +150,7 @@ function validateAmounts(scenario: ScenarioDefinition): void {
   const values: Array<[string, string]> = [];
   for (const step of scenario.steps) {
     if ("amount" in step) values.push([`step ${step.id} amount`, step.amount]);
+    if (step.type === "createAccount") values.push([`step ${step.id} startingBalance`, step.startingBalance]);
     if ("limit" in step && step.limit) values.push([`step ${step.id} limit`, step.limit]);
     if (step.type === "manageSellOffer") values.push([`step ${step.id} price`, step.price]);
     if (step.type === "pathPaymentStrictReceive") values.push([`step ${step.id} sendMax`, step.sendMax], [`step ${step.id} destAmount`, step.destAmount]);
@@ -202,6 +203,10 @@ function validateReferences(scenario: ScenarioDefinition): void {
       if (!assets.has(step.sellingAsset)) issues.push(`step ${step.id} references unknown selling asset ${step.sellingAsset}`);
       if (!assets.has(step.buyingAsset)) issues.push(`step ${step.id} references unknown buying asset ${step.buyingAsset}`);
       if (step.sellingAsset === step.buyingAsset) issues.push(`step ${step.id} must sell and buy different assets`);
+    } else if (step.type === "createAccount") {
+      if (!accounts.has(step.from)) issues.push(`step ${step.id} references unknown source account ${step.from}`);
+      if (!accounts.has(step.to)) issues.push(`step ${step.id} references unknown destination account ${step.to}`);
+      if (step.from === step.to) issues.push(`step ${step.id} must create a different account`);
     } else if (step.type === "beginSponsoringFutureReserves" || step.type === "revokeSponsorship") {
       if (!accounts.has(step.sponsor)) issues.push(`step ${step.id} references unknown sponsor account ${step.sponsor}`);
       if (!accounts.has(step.sponsored)) issues.push(`step ${step.id} references unknown sponsored account ${step.sponsored}`);
