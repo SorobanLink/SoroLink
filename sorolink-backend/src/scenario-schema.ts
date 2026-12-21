@@ -1,6 +1,6 @@
 import { Ajv, type ErrorObject } from "ajv";
 import type { ScenarioAssertion, ScenarioDefinition } from "./domain.js";
-import { isTextMemo, TEXT_MEMO_MAX_BYTES } from "./text-memo.js";
+import { isHashMemo, isTextMemo, HASH_MEMO_HEX_LENGTH, TEXT_MEMO_MAX_BYTES } from "./text-memo.js";
 
 export const SCENARIO_LIMITS = {
   accounts: 10,
@@ -26,6 +26,7 @@ const resultCode = { type: "string", pattern: "^[a-z][a-z0-9_]{0,63}$", maxLengt
 export const SEMVER_PATTERN = "^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$";
 export const semverVersion = { type: "string", pattern: SEMVER_PATTERN, maxLength: 32 } as const;
 const memo = { type: "string", maxLength: TEXT_MEMO_MAX_BYTES, pattern: "^[^\u0000-\u001F\u007F-\u009F\u2028\u2029]*$", description: "Text memo: at most 28 UTF-8 bytes (not characters), including empty text. The server rejects malformed Unicode, control characters, line separators, and over-28-byte values." } as const;
+const hashMemo = { type: "string", minLength: HASH_MEMO_HEX_LENGTH, maxLength: HASH_MEMO_HEX_LENGTH, pattern: "^[0-9a-f]{64}$", description: "Hash memo: exactly 32 bytes encoded as 64 lowercase hex characters. Only this public hash value is exposed in reports." } as const;
 
 export const scenarioSchemaV1 = {
   $id: "https://sorolink.dev/schemas/scenario-v1.json",
@@ -57,7 +58,7 @@ export const scenarioSchemaV1 = {
       type: "array", minItems: 0, maxItems: SCENARIO_LIMITS.steps,
       items: { oneOf: [
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "asset"], properties: { id, type: { const: "changeTrust" }, account: id, asset: id, limit: nonNegativeAmount } },
-        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "asset", "amount"], properties: { id, type: { const: "payment" }, from: id, to: id, asset: id, amount: positiveAmount, memo } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "asset", "amount"], properties: { id, type: { const: "payment" }, from: id, to: id, asset: id, amount: positiveAmount, memo, hashMemo } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "amount", "price"], properties: { id, type: { const: "manageSellOffer" }, account: id, sellingAsset: id, buyingAsset: id, amount: positiveAmount, price: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: SCENARIO_LIMITS.pathAssets, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: SCENARIO_LIMITS.pathAssets, items: id } } },
@@ -68,6 +69,7 @@ export const scenarioSchemaV1 = {
       type: "array", minItems: 1, maxItems: SCENARIO_LIMITS.assertions,
       items: { oneOf: [
         { type: "object", additionalProperties: false, required: ["type", "step", "memo"], properties: { type: { const: "transactionMemoEquals" }, step: id, memo: { ...memo, minLength: 1 } } },
+        { type: "object", additionalProperties: false, required: ["type", "step", "hashMemo"], properties: { type: { const: "transactionHashMemoEquals" }, step: id, hashMemo } },
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "amount"], properties: { type: { const: "balanceEquals" }, account: id, asset: id, amount } },
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "amount"], properties: { type: { const: "balanceChangedBy" }, account: id, asset: id, amount: signedAmount } },
         { type: "object", additionalProperties: false, required: ["type", "step"], properties: { type: { enum: ["stepSucceeded", "transactionConfirmed"] }, step: id } },
@@ -99,9 +101,12 @@ export function validateScenarioDefinition(value: unknown): ScenarioDefinition {
   const memoIssues: string[] = [];
   for (const step of value.steps) {
     if (step.type === "payment" && step.memo !== undefined && !isTextMemo(step.memo)) memoIssues.push(`step ${step.id} memo must be valid Unicode, contain no control characters, and be at most 28 UTF-8 bytes`);
+    if (step.type === "payment" && step.hashMemo !== undefined && !isHashMemo(step.hashMemo)) memoIssues.push(`step ${step.id} hashMemo must be exactly 32 bytes encoded as 64 lowercase hex characters`);
+    if (step.type === "payment" && step.memo !== undefined && step.hashMemo !== undefined) memoIssues.push(`step ${step.id} must not set both memo and hashMemo`);
   }
   for (const assertion of value.assertions) {
     if (assertion.type === "transactionMemoEquals" && !isTextMemo(assertion.memo)) memoIssues.push("assertion transactionMemoEquals memo must be valid Unicode, contain no control characters, and be at most 28 UTF-8 bytes");
+    if (assertion.type === "transactionHashMemoEquals" && !isHashMemo(assertion.hashMemo)) memoIssues.push("assertion transactionHashMemoEquals hashMemo must be exactly 32 bytes encoded as 64 lowercase hex characters");
   }
   if (memoIssues.length) throw new ScenarioValidationError(memoIssues);
   return structuredClone(value);
