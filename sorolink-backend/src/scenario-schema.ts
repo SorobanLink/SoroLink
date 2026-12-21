@@ -17,6 +17,8 @@ const nonNegativeAmount = { ...amount } as const;
 const signedAmount = { type: "string", pattern: "^-?(?:0|[1-9][0-9]{0,11})(?:\\.[0-9]{1,7})?$", maxLength: 21 } as const;
 const code = { type: "string", pattern: "^[A-Z0-9]{1,12}$", maxLength: 12 } as const;
 const resultCode = { type: "string", pattern: "^[a-z][a-z0-9_]{0,63}$", maxLength: 64 } as const;
+/** Issue #305: bounded Stellar offer identifier reference (signed 64-bit, positive). */
+const offerId = { type: "string", pattern: "^[1-9][0-9]{0,18}$", maxLength: 19 } as const;
 /**
  * Issue #42: scenario versions are semantic version strings (MAJOR.MINOR.PATCH).
  * Bundled scenarios start at 1.0.0; bump the version whenever the definition changes.
@@ -57,6 +59,7 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "asset"], properties: { id, type: { const: "changeTrust" }, account: id, asset: id, limit: nonNegativeAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "asset", "amount"], properties: { id, type: { const: "payment" }, from: id, to: id, asset: id, amount: positiveAmount, memo } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "amount", "price"], properties: { id, type: { const: "manageSellOffer" }, account: id, sellingAsset: id, buyingAsset: id, amount: positiveAmount, price: positiveAmount } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "account", "offerId", "sellingAsset", "buyingAsset"], properties: { id, type: { const: "manageOfferCancel" }, account: id, offerId, sellingAsset: id, buyingAsset: id } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account"], properties: { id, type: { const: "createAccount" }, account: id } },
@@ -73,6 +76,7 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["type", "account", "asset"], properties: { type: { enum: ["trustlineExists", "trustlineMissing"] }, account: id, asset: id } },
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "limit"], properties: { type: { const: "trustlineLimitEquals" }, account: id, asset: id, limit: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["type", "account"], properties: { type: { enum: ["accountExists", "accountMissing"] }, account: id } },
+        { type: "object", additionalProperties: false, required: ["type", "account", "offerId"], properties: { type: { const: "offerMissing" }, account: id, offerId } },
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "amount", "step"], properties: { type: { const: "feeAwareNativeBalanceDelta" }, account: id, asset: id, amount: signedAmount, step: id } },
       ] },
     },
@@ -188,6 +192,12 @@ function validateReferences(scenario: ScenarioDefinition): void {
       if (!assets.has(step.sellingAsset)) issues.push(`step ${step.id} references unknown selling asset ${step.sellingAsset}`);
       if (!assets.has(step.buyingAsset)) issues.push(`step ${step.id} references unknown buying asset ${step.buyingAsset}`);
       if (step.sellingAsset === step.buyingAsset) issues.push(`step ${step.id} must sell and buy different assets`);
+    } else if (step.type === "manageOfferCancel") {
+      if (!accounts.has(step.account)) issues.push(`step ${step.id} references unknown account ${step.account}`);
+      if (!assets.has(step.sellingAsset)) issues.push(`step ${step.id} references unknown selling asset ${step.sellingAsset}`);
+      if (!assets.has(step.buyingAsset)) issues.push(`step ${step.id} references unknown buying asset ${step.buyingAsset}`);
+      if (step.sellingAsset === step.buyingAsset) issues.push(`step ${step.id} must sell and buy different assets`);
+      if (BigInt(step.offerId) > 9_223_372_036_854_775_807n) issues.push(`step ${step.id} offerId exceeds Stellar's signed 64-bit offer identifier limit`);
     } else {
       if (!accounts.has(step.from)) issues.push(`step ${step.id} references unknown source account ${step.from}`);
       if (!accounts.has(step.to)) issues.push(`step ${step.id} references unknown destination account ${step.to}`);
