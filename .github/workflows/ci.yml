@@ -96,4 +96,7 @@ jobs:
       - name: Build CLI
         working-directory: sorolink-cli
         run: npm run build
+      - name: Verify packed CLI package
+        working-directory: sorolink-cli
+        run: npm run test -- test/packaging.test.ts
 
