@@ -25,7 +25,8 @@ export type ScenarioStep =
   | { id: string; type: "payment"; from: string; to: string; asset: string; amount: string; memo?: string }
   | { id: string; type: "manageSellOffer"; account: string; sellingAsset: string; buyingAsset: string; amount: string; price: string }
   | { id: string; type: "pathPaymentStrictReceive"; from: string; to: string; sendAsset: string; sendMax: string; destAsset: string; destAmount: string; path: string[] }
-  | { id: string; type: "pathPaymentStrictSend"; from: string; to: string; sendAsset: string; sendAmount: string; destAsset: string; destMin: string; path: string[] };
+  | { id: string; type: "pathPaymentStrictSend"; from: string; to: string; sendAsset: string; sendAmount: string; destAsset: string; destMin: string; path: string[] }
+  | { id: string; type: "manageData"; account: string; key: string; value?: string };
 
 export type ScenarioAssertion =
   | { type: "transactionMemoEquals"; step: string; memo: string }
@@ -35,6 +36,8 @@ export type ScenarioAssertion =
   | { type: "trustlineExists" | "trustlineMissing"; account: string; asset: string }
   | { type: "trustlineLimitEquals"; account: string; asset: string; limit: string }
   | { type: "accountExists" | "accountMissing"; account: string }
+  | { type: "dataEntryExists"; account: string; key: string; value?: string }
+  | { type: "dataEntryMissing"; account: string; key: string }
   | { type: "feeAwareNativeBalanceDelta"; account: string; asset: string; amount: string; step: string };
 
 export interface ScenarioDefinition {
