@@ -349,6 +349,11 @@ export class StellarTestnetGateway implements LedgerGateway {
         }
         return comparison(definition.type, canonicalDecimal(definition.limit), canonicalDecimal(actual), `Trustline limit for ${definition.account}/${definition.asset} matched ${canonicalDecimal(definition.limit)}.`);
       }
+      case "accountFlagsEqual": {
+        const actual = await executeBounded(`assert-${definition.type}`, options, async () => this.accountFlags(required(accounts, definition.account).publicKey()));
+        const expected = canonicalAccountFlags(definition.flags);
+        return comparison(definition.type, expected, actual, `Account flags for ${definition.account} matched ${expected}.`);
+      }
       case "feeAwareNativeBalanceDelta": {
         const before = required(initialBalances, balanceKey(definition.account, definition.asset));
         const after = await this.readBalanceOrZero(required(accounts, definition.account).publicKey(), required(assets, definition.asset), options, `assert-${definition.type}`);
