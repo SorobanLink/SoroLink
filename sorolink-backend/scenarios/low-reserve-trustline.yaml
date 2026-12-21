@@ -1,0 +1,42 @@
+schemaVersion: 1
+id: low-reserve-trustline
+version: "1.0.0"
+name: Low reserve trustline
+description: Verify that adding a trustline fails with op_low_reserve when the account cannot cover the reserve, leaving the ledger unchanged.
+network: testnet
+accounts:
+  - id: issuer
+    generate: true
+    fund: true
+  - id: holder
+    generate: true
+    fund: true
+assets:
+  - id: xlm
+    type: native
+  - id: reserve-asset
+    type: issued
+    code: RESERVE
+    issuer: issuer
+steps:
+  - id: drain-holder
+    type: payment
+    from: holder
+    to: issuer
+    asset: xlm
+    amount: "9999"
+  - id: add-trustline
+    type: changeTrust
+    account: holder
+    asset: reserve-asset
+assertions:
+  - type: stepSucceeded
+    step: drain-holder
+  - type: stepFailedWith
+    step: add-trustline
+    transactionCode: tx_failed
+    operationCodes:
+      - op_low_reserve
+  - type: trustlineMissing
+    account: holder
+    asset: reserve-asset

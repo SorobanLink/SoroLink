@@ -15,6 +15,23 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ METRICS_ENABLED: "yes" })).toThrow(/METRICS_ENABLED/);
   });
 
+  it("trusts no proxies unless they are listed explicitly", () => {
+    expect(loadConfig({})).not.toHaveProperty("trustedProxies");
+    expect(loadConfig({ TRUSTED_PROXIES: " " })).not.toHaveProperty("trustedProxies");
+    expect(loadConfig({ TRUSTED_PROXIES: "loopback, 10.0.0.0/8,203.0.113.7, fd00::/8" }).trustedProxies)
+      .toEqual(["loopback", "10.0.0.0/8", "203.0.113.7", "fd00::/8"]);
+  });
+
+  it.each(["true", "*", "1", "proxy.internal", "10.0.0.0/33", "0.0.0.0/0", "::/0", "10.0.0.1,", "10.0.0.0/8/8"])("rejects the unsafe or malformed trusted proxy list %s", (value) => {
+    expect(() => loadConfig({ TRUSTED_PROXIES: value })).toThrow(/TRUSTED_PROXIES/);
+  });
+
+  it("rejects a short export cursor secret", () => {
+    expect(loadConfig({})).not.toHaveProperty("exportCursorSecret");
+    expect(loadConfig({ EXPORT_CURSOR_SECRET: "x".repeat(32) }).exportCursorSecret).toBe("x".repeat(32));
+    expect(() => loadConfig({ EXPORT_CURSOR_SECRET: "short" })).toThrow(/EXPORT_CURSOR_SECRET/);
+  });
+
   it("rejects Mainnet configuration", () => {
     expect(() => loadConfig({ STELLAR_HORIZON_URL: "https://horizon.stellar.org" })).toThrow(/Testnet/);
   });

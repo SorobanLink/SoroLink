@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RunReport } from "../src/domain.js";
 import { Database, runMigrations } from "../src/database.js";
 import type { AppConfig } from "../src/config.js";
-import { PostgresRunStore } from "../src/run-store.js";
+import { PostgresRunStore, type RunExportPosition, type RunExportRow } from "../src/run-store.js";
 import { PublishedScenarioRepository } from "../src/published-scenarios.js";
 import { createScenarioRegistry } from "../src/scenarios.js";
 import { buildApp } from "../src/app.js";
@@ -159,6 +159,28 @@ const postgresAvailable = process.platform !== "win32" || existsSync("C:/Windows
     } finally {
       await app.close();
     }
+  });
+
+  it("filters exports by status and resumes them without duplicates or omissions", async () => {
+    const createdAt = new Date().toISOString();
+    const scenarioId = "export-resume";
+    // Identical timestamps exercise the run_id tiebreaker.
+    const passed = Array.from({ length: 5 }, () => report({ scenarioId, status: "passed", createdAt, completedAt: createdAt }));
+    const failed = report({ scenarioId, status: "failed", createdAt, completedAt: createdAt });
+    for (const run of [...passed, failed]) await store.create(run);
+
+    const collect = async (after?: RunExportPosition) => {
+      const rows: RunExportRow[] = [];
+      for await (const row of store.exportRows({ batchSize: 2, status: "passed", ...(after && { after }) })) rows.push(row);
+      return rows;
+    };
+    const all = await collect();
+    expect(all.every((row) => row.status === "passed")).toBe(true);
+    const ours = all.filter((row) => row.scenarioId === scenarioId);
+    expect(ours.map((row) => row.runId)).toEqual(passed.map((run) => run.id).sort());
+
+    const resumed = await collect(ours[1]!.position);
+    expect(resumed.filter((row) => row.scenarioId === scenarioId).map((row) => row.runId)).toEqual(ours.slice(2).map((row) => row.runId));
   });
 
   it("serves persisted run history after rebuilding the API app", async () => {

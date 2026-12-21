@@ -16,6 +16,7 @@ const SAFE_RUN_ERROR_CODES = new Set([
   "ASSERTION_FAILED",
   "CIRCUIT_OPEN",
   "FRIENDBOT_UNAVAILABLE",
+  "HORIZON_RATE_LIMITED",
   "HORIZON_UNAVAILABLE",
   "INTERNAL_ERROR",
   "NETWORK_UNAVAILABLE",
@@ -65,6 +66,60 @@ export type RunFinalizationResult =
   | { outcome: "persisted"; report: RunReport }
   | { outcome: "conflict"; report: RunReport | undefined };
 
+/**
+ * Sanitized run status update emitted to status-stream subscribers.
+ *
+ * Only run status, summary counters, and step evidence are included. Generated
+ * keys and raw upstream responses are never part of this payload.
+ */
+export interface RunStatusUpdate {
+  runId: string;
+  status: RunReport["status"];
+  updatedAt: string;
+  summary: RunSummary;
+  steps: RunReport["steps"];
+  error?: RunError;
+}
+
+export type RunStatusListener = (update: RunStatusUpdate) => void;
+
+const TERMINAL_STATUSES: ReadonlySet<RunReport["status"]> = new Set(["passed", "failed", "cancelled"]);
+
+function isTerminalStatus(status: RunReport["status"]): boolean {
+  return TERMINAL_STATUSES.has(status);
+}
+
+function sanitizeStep(step: RunReport["steps"][number]): RunReport["steps"][number] {
+  return {
+    name: step.name,
+    status: step.status,
+    startedAt: step.startedAt,
+    completedAt: step.completedAt,
+    durationMs: step.durationMs,
+    ...(step.error !== undefined && { error: sanitizeError(step.error) }),
+  };
+}
+
+function sanitizeError(error: RunError): RunError {
+  return {
+    code: SAFE_RUN_ERROR_CODES.has(error.code) || isStableStellarErrorCode(error.code) ? error.code : "INTERNAL_ERROR",
+    message: error.message,
+    category: error.category,
+    retryable: error.retryable,
+  };
+}
+
+function sanitizeUpdate(run: RunReport): RunStatusUpdate {
+  return {
+    runId: run.id,
+    status: run.status,
+    updatedAt: run.completedAt ?? new Date().toISOString(),
+    summary: { ...run.summary },
+    steps: run.steps.map(sanitizeStep),
+    ...(run.error !== undefined && { error: sanitizeError(run.error) }),
+  };
+}
+
 export class RunService {
   #activeRuns = 0;
   #draining = false;
@@ -78,6 +133,8 @@ export class RunService {
   #runDurationTotalMilliseconds = 0;
   /** AbortControllers keyed by run ID, present only while a run is active. */
   readonly #cancelControllers = new Map<string, AbortController>();
+  /** Status-stream listeners keyed by run ID; removed once the run is terminal. */
+  readonly #statusListeners = new Map<string, Set<RunStatusListener>>();
 
   constructor(
     private readonly store: RunStore,
@@ -213,6 +270,42 @@ export class RunService {
     return Promise.resolve(this.store.get(id));
   }
 
+  /**
+   * Subscribe to sanitized status updates for a single run.
+   *
+   * Returns an unsubscribe function. Listeners are automatically removed once
+   * the run reaches a terminal status.
+   */
+  subscribe(id: string, listener: RunStatusListener): () => void {
+    let listeners = this.#statusListeners.get(id);
+    if (!listeners) {
+      listeners = new Set();
+      this.#statusListeners.set(id, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = this.#statusListeners.get(id);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.#statusListeners.delete(id);
+    };
+  }
+
+  /** Emit a sanitized status update to all subscribers of the run. */
+  #emitStatus(run: RunReport): void {
+    const listeners = this.#statusListeners.get(run.id);
+    if (!listeners || listeners.size === 0) return;
+    const update = sanitizeUpdate(run);
+    for (const listener of [...listeners]) {
+      try {
+        listener(update);
+      } catch {
+        // A failing subscriber must never break run execution.
+      }
+    }
+    if (isTerminalStatus(run.status)) this.#statusListeners.delete(run.id);
+  }
+
   /** Issue #41: one page of retained runs, newest first. */
   list(limit: number, offset: number): Promise<RunPage> {
     return Promise.resolve(this.store.list(limit, offset));
@@ -263,11 +356,14 @@ export class RunService {
     const totalDurationMs = Math.max(0, Date.parse(completedAt) - Date.parse(cancelled.createdAt));
     const steps = ensureStepsTiming(cancelled.steps, cancelled.createdAt, completedAt, totalDurationMs);
     if (steps !== cancelled.steps) {
-      return this.store.update(id, {
+      const updated = await this.store.update(id, {
         steps,
         summary: summarize(steps, cancelled.assertions, totalDurationMs),
       });
+      this.#emitStatus(updated);
+      return updated;
     }
+    this.#emitStatus(cancelled);
     return cancelled;
   }
 
@@ -278,10 +374,12 @@ export class RunService {
     let outcome: "passed" | "failed" | "cancelled" = "failed";
     let errorCode: string | undefined;
     try {
-      await this.store.update(id, { status: "validating" });
+      const validating = await this.store.update(id, { status: "validating" });
+      this.#emitStatus(validating);
       // If drain() was called between start() and this point, abort immediately.
       if (this.#draining) controller.abort();
-      await this.store.update(id, { status: "running" });
+      const running = await this.store.update(id, { status: "running" });
+      this.#emitStatus(running);
       const execution = this.ledger.execute(scenario, {
         signal: controller.signal,
         stepTimeoutMs: this.options.stepTimeoutMs,
@@ -291,7 +389,8 @@ export class RunService {
             if (!current || current.status === "passed" || current.status === "failed" || current.status === "cancelled") return;
             const elapsedMs = Math.max(0, this.now() - startedAt);
             const steps = [...current.steps, ensureStepTiming(step, new Date(this.now()).toISOString(), elapsedMs)];
-            await this.store.update(id, { steps, summary: summarize(steps, current.assertions, elapsedMs) });
+            const updated = await this.store.update(id, { steps, summary: summarize(steps, current.assertions, elapsedMs) });
+            this.#emitStatus(updated);
           });
         },
         onAssertion: (assertion) => {
@@ -300,7 +399,8 @@ export class RunService {
             if (!current || current.status === "passed" || current.status === "failed" || current.status === "cancelled") return;
             const assertions = [...current.assertions, assertion];
             const elapsedMs = Math.max(0, this.now() - startedAt);
-            await this.store.update(id, { assertions, summary: summarize(current.steps, assertions, elapsedMs) });
+            const updated = await this.store.update(id, { assertions, summary: summarize(current.steps, assertions, elapsedMs) });
+            this.#emitStatus(updated);
           });
         },
       });
@@ -348,6 +448,8 @@ export class RunService {
         outcome = persistedStatus === "passed" ? "passed" : persistedStatus === "cancelled" ? "cancelled" : "failed";
         return;
       }
+
+      this.#emitStatus(terminal);
       outcome = passed ? "passed" : "failed";
     } catch (error) {
       await progressUpdates;
@@ -379,8 +481,10 @@ export class RunService {
         outcome = persistedStatus === "passed" ? "passed" : persistedStatus === "cancelled" ? "cancelled" : "failed";
         return;
       }
+      this.#emitStatus(failed);
     } finally {
       this.#cancelControllers.delete(id);
+      this.#statusListeners.delete(id);
       controller.abort();
       this.#activeRuns -= 1;
       if (outcome === "passed") this.#passedRuns += 1;
