@@ -60,6 +60,9 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account"], properties: { id, type: { const: "createAccount" }, account: id } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "sponsor", "sponsored"], properties: { id, type: { const: "beginSponsoringFutureReserves" }, sponsor: id, sponsored: id } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "sponsored"], properties: { id, type: { const: "endSponsoringFutureReserves" }, sponsored: id } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "sponsor", "sponsored"], properties: { id, type: { const: "revokeSponsorship" }, sponsor: id, sponsored: id } },
       ] },
     },
     assertions: {
@@ -74,6 +77,7 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "limit"], properties: { type: { const: "trustlineLimitEquals" }, account: id, asset: id, limit: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["type", "account"], properties: { type: { enum: ["accountExists", "accountMissing"] }, account: id } },
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "amount", "step"], properties: { type: { const: "feeAwareNativeBalanceDelta" }, account: id, asset: id, amount: signedAmount, step: id } },
+        { type: "object", additionalProperties: false, required: ["type", "account"], properties: { type: { enum: ["sponsoredEntryExists", "sponsoredEntryReleased"] }, account: id } },
       ] },
     },
   },
@@ -197,6 +201,12 @@ function validateReferences(scenario: ScenarioDefinition): void {
       if (!assets.has(step.sellingAsset)) issues.push(`step ${step.id} references unknown selling asset ${step.sellingAsset}`);
       if (!assets.has(step.buyingAsset)) issues.push(`step ${step.id} references unknown buying asset ${step.buyingAsset}`);
       if (step.sellingAsset === step.buyingAsset) issues.push(`step ${step.id} must sell and buy different assets`);
+    } else if (step.type === "beginSponsoringFutureReserves" || step.type === "revokeSponsorship") {
+      if (!accounts.has(step.sponsor)) issues.push(`step ${step.id} references unknown sponsor account ${step.sponsor}`);
+      if (!accounts.has(step.sponsored)) issues.push(`step ${step.id} references unknown sponsored account ${step.sponsored}`);
+      if (step.sponsor === step.sponsored) issues.push(`step ${step.id} must sponsor a different account`);
+    } else if (step.type === "endSponsoringFutureReserves") {
+      if (!accounts.has(step.sponsored)) issues.push(`step ${step.id} references unknown sponsored account ${step.sponsored}`);
     } else {
       if (!accounts.has(step.from)) issues.push(`step ${step.id} references unknown source account ${step.from}`);
       if (!accounts.has(step.to)) issues.push(`step ${step.id} references unknown destination account ${step.to}`);
