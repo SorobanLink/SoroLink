@@ -21,6 +21,7 @@ export type ScenarioAsset =
 
 export type ScenarioStep =
   | { id: string; type: "changeTrust"; account: string; asset: string; limit?: string }
+  | { id: string; type: "setTrustLineFlags"; account: string; asset: string; authorize: boolean }
   | { id: string; type: "payment"; from: string; to: string; asset: string; amount: string; memo?: string }
   | { id: string; type: "manageSellOffer"; account: string; sellingAsset: string; buyingAsset: string; amount: string; price: string }
   | { id: string; type: "pathPaymentStrictReceive"; from: string; to: string; sendAsset: string; sendMax: string; destAsset: string; destAmount: string; path: string[] }
