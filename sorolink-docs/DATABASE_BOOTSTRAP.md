@@ -90,11 +90,13 @@ Current migrations:
 ## Step 5 — Verify migration status
 
 ```bash
-npm run db:migrate-status
+npm run migrate:status
 ```
 
 This prints each migration with its applied/pending status and the stored
-checksum. All migrations should show `applied`.
+checksum. All migrations should show `applied`. See the
+[migration verification runbook](./MIGRATION_VERIFICATION.md) for checksum
+mismatch diagnosis and the forward-repair policy.
 
 ## Step 6 — Run reconcile
 

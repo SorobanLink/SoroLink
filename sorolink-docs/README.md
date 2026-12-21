@@ -7,10 +7,13 @@ The documentation source for the SoroLink project.
 - [MVP specification](./MVP.md)
 - [System architecture](./ARCHITECTURE.md)
 - [Backend API contract](./API.md)
+- [Backend environment variables](./ENVIRONMENT.md)
 - [Scenario format](./SCENARIOS.md)
 - [Scenario security best practices](./SCENARIO_SECURITY.md)
 - [Terminology glossary](./GLOSSARY.md)
+- [Dependency license policy](./LICENSE_COMPLIANCE.md)
 - [Issued asset payment lifecycle](./LIFECYCLE_ISSUED_ASSET_PAYMENT.md)
+- [PostgreSQL migration verification runbook](./MIGRATION_VERIFICATION.md)
 - [Contributor backlog](./BACKLOG.md)
 - [20 additional contributor issues — 19 October 2026](./ADDITIONAL_ISSUES_2026-10-19.md)
 

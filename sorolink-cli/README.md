@@ -1,8 +1,19 @@
-# ESURE CLI
+# SoroLink CLI
 
 Command-line interface for running Stellar Testnet scenario tests.
 
 ## Installation
+
+### Package distribution status
+
+The CLI is **not published to npm yet**. There is no installable `@sorolink/cli`
+package on the public registry, so `npx sorolink ...` and `npm install -g
+@sorolink/cli` do not work today. Until a release is published, install the CLI
+from a repository checkout.
+
+### Repository-local installation
+
+Run these steps from the repository root:
 
 ```bash
 cd sorolink-cli
@@ -10,8 +21,26 @@ npm ci
 npm run build
 ```
 
-The CLI is not published to npm yet. The commands below use the built entry
-point directly so they work from this repository checkout.
+This produces `sorolink-cli/dist/cli.js`, which is the entry point used by every
+command in this document. The `sorolink` binary declared in `package.json` is
+only linked when the package is installed, so from a checkout invoke the built
+file directly:
+
+```bash
+node ./dist/cli.js --help
+node ./dist/cli.js --version
+```
+
+To get a `sorolink` command on your `PATH` without publishing, link the package
+locally from the `sorolink-cli` directory:
+
+```bash
+npm link
+sorolink --version
+```
+
+`npm link` requires the backend workspace dependency to be installed, so run
+`npm ci` in `sorolink-backend` first if you have not already.
 
 ## Usage
 
@@ -31,8 +60,8 @@ node ./dist/cli.js validate ./my-scenario.json
 ### Validate an archived JSON report offline
 
 ```bash
-npx sorolink report validate ./run-report.json
-npx sorolink report validate ./run-report.json --output json
+node ./dist/cli.js report validate ./run-report.json
+node ./dist/cli.js report validate ./run-report.json --output json
 ```
 
 This command reads at most 5 MiB, checks the backend's maintained run-report
@@ -197,7 +226,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Install ESURE CLI
+      - name: Install SoroLink CLI
         run: |
           cd sorolink-cli
           npm ci
@@ -208,7 +237,7 @@ jobs:
 
 ## Security
 
-ESURE CLI is restricted to Stellar Testnet only. It rejects:
+SoroLink CLI is restricted to Stellar Testnet only. It rejects:
 
 - Mainnet network configurations
 - Secret seeds in scenario files
@@ -222,7 +251,7 @@ Generated Testnet secrets remain ephemeral and are never persisted.
 
 ### `sorolink list`
 
-Lists all bundled scenarios available in ESURE.
+Lists all bundled scenarios available in SoroLink.
 
 **Options:**
 

@@ -1,4 +1,5 @@
-export type RunStatus = "requested" | "validating" | "running" | "passed" | "failed" | "cancelled";
+export const RUN_STATUSES = ["requested", "validating", "running", "passed", "failed", "cancelled"] as const;
+export type RunStatus = (typeof RUN_STATUSES)[number];
 export type StepStatus = "passed" | "failed";
 
 export interface ScenarioSummary {
@@ -21,7 +22,7 @@ export type ScenarioAsset =
 
 export type ScenarioStep =
   | { id: string; type: "changeTrust"; account: string; asset: string; limit?: string }
-  | { id: string; type: "payment"; from: string; to: string; asset: string; amount: string; memo?: string }
+  | { id: string; type: "payment"; from: string; to: string; asset: string; amount: string; memo?: string; timeBoundOffsetSeconds?: number }
   | { id: string; type: "manageSellOffer"; account: string; sellingAsset: string; buyingAsset: string; amount: string; price: string }
   | { id: string; type: "pathPaymentStrictReceive"; from: string; to: string; sendAsset: string; sendMax: string; destAsset: string; destAmount: string; path: string[] }
   | { id: string; type: "pathPaymentStrictSend"; from: string; to: string; sendAsset: string; sendAmount: string; destAsset: string; destMin: string; path: string[] };
@@ -34,7 +35,9 @@ export type ScenarioAssertion =
   | { type: "trustlineExists" | "trustlineMissing"; account: string; asset: string }
   | { type: "trustlineLimitEquals"; account: string; asset: string; limit: string }
   | { type: "accountExists" | "accountMissing"; account: string }
-  | { type: "feeAwareNativeBalanceDelta"; account: string; asset: string; amount: string; step: string };
+  | { type: "feeAwareNativeBalanceDelta"; account: string; asset: string; amount: string; step: string }
+  | { type: "signerWeightEquals"; account: string; signer: string; weight: number }
+  | { type: "thresholdsEqual"; account: string; low: number; medium: number; high: number };
 
 export interface ScenarioDefinition {
   schemaVersion: 1;
@@ -108,6 +111,8 @@ export interface RunError {
   failedStepId?: string;
   stellarTransactionCode?: string;
   stellarOperationCodes?: string[];
+  /** Raw Horizon HTTP status. Present only when `code` is HORIZON_RATE_LIMITED. */
+  horizonStatus?: number;
 }
 
 export interface RunSummary {

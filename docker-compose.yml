@@ -1,0 +1,79 @@
+# Local development stack. See "Development" in README.md.
+# The credentials here are for local use only.
+name: sorolink
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: sorolink
+      POSTGRES_PASSWORD: local-development-only
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Init scripts run once, when the data volume is first created.
+      - ./sorolink-backend/database/bootstrap-roles.sql:/docker-entrypoint-initdb.d/01-bootstrap-roles.sql:ro
+      - ./sorolink-backend/database/compose-logins.sql:/docker-entrypoint-initdb.d/02-compose-logins.sql:ro
+    healthcheck:
+      # Check over TCP: the temporary server used for init scripts listens only
+      # on a Unix socket, so this passes only after initialization is complete.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "sorolink"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # One-shot job. The migration credential is never given to the backend.
+  migrate:
+    build: &backend-build
+      context: ./sorolink-backend
+      dockerfile: Dockerfile.dev
+    command: ["sh", "-c", "npm run db:migrate && npm run db:reconcile"]
+    environment:
+      DATABASE_MIGRATION_URL: postgresql://sorolink_migration_login:local-development-only@postgres:5432/sorolink
+    volumes: &backend-volumes
+      - ./sorolink-backend/src:/app/src:ro
+      - ./sorolink-backend/scenarios:/app/scenarios:ro
+      - ./sorolink-backend/migrations:/app/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    build: *backend-build
+    init: true
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3001"
+      PERSISTENCE_MODE: published
+      DATABASE_URL: postgresql://sorolink_app_login:local-development-only@postgres:5432/sorolink
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes: *backend-volumes
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  frontend:
+    build:
+      context: ./sorolink-frontend
+      dockerfile: Dockerfile.dev
+    init: true
+    environment:
+      ESURE_BACKEND_URL: http://backend:3001
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./sorolink-frontend/src:/app/src:ro
+      - ./sorolink-frontend/public:/app/public:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  postgres-data:

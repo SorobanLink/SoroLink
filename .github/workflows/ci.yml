@@ -4,53 +4,64 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  backend:
-    name: Backend checks
+  checks:
+    name: ${{ matrix.name }} checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      # Cancel the remaining packages as soon as one fails.
+      fail-fast: true
+      matrix:
+        include:
+          - name: Backend
+            package: sorolink-backend
+            run: |
+              npm run check
+              npm run build
+          - name: Frontend
+            package: sorolink-frontend
+            # The frontend check script already includes the production build.
+            run: npm run check
+          - name: CLI
+            package: sorolink-cli
+            run: |
+              npm run typecheck
+              npm run test
+              npm run build
     defaults:
       run:
-        working-directory: sorolink-backend
+        working-directory: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      # The CLI links to the backend package, so it reuses the backend cache.
+      - name: Set up backend dependencies for the CLI
+        if: matrix.package == 'sorolink-cli'
+        uses: ./.github/actions/setup-package
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: sorolink-backend/package-lock.json
-      - run: npm ci
-      - run: npm run check
-      - run: npm run build
-
-  frontend:
-    name: Frontend checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: sorolink-frontend
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+          package: sorolink-backend
+      - name: Set up ${{ matrix.name }} dependencies
+        uses: ./.github/actions/setup-package
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: sorolink-frontend/package-lock.json
-      - run: npm ci
-      - run: npm run check
-      - run: npm run build
-      - run: npx playwright install --with-deps chromium
-      - run: npm run test:e2e:prod
+          package: ${{ matrix.package }}
+      - name: Run checks
+        run: ${{ matrix.run }}
+      - name: Install Playwright browser
+        if: matrix.package == 'sorolink-frontend'
+        run: npm exec --no-workspaces -- playwright install --with-deps chromium
+      - name: Run end-to-end tests
+        if: matrix.package == 'sorolink-frontend'
+        run: npm run test:e2e:prod
       - name: Upload test artifacts on failure
-        if: failure()
+        if: failure() && matrix.package == 'sorolink-frontend'
         uses: actions/upload-artifact@v7
         with:
-          name: playwright-report-${{ matrix.node-version || 'default' }}
+          name: playwright-report
           path: sorolink-frontend/playwright-report/
           retention-days: 7
           if-no-files-found: ignore
@@ -72,30 +83,33 @@ jobs:
       - name: Fail on jsx-a11y violations
         run: npm run lint:a11y
 
-  cli:
-    name: CLI checks
+  timing:
+    name: CI timing
+    needs: [checks, frontend-a11y]
+    if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    permissions:
+      actions: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      - name: Install backend dependencies
-        working-directory: sorolink-backend
-        run: npm ci
-      - name: Install CLI dependencies
-        working-directory: sorolink-cli
-        run: npm ci
-      - name: Typecheck CLI
-        working-directory: sorolink-cli
-        run: npm run typecheck
-      - name: Test CLI
-        working-directory: sorolink-cli
-        run: npm run test
-      - name: Build CLI
-        working-directory: sorolink-cli
-        run: npm run build
+      - name: Compare sequential and parallel time
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS_PATH: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+        run: |
+          gh api "$JOBS_PATH" --jq '
+            [.jobs[]
+              | select(.status == "completed" and .conclusion != "skipped" and .started_at and .completed_at)
+              | {name, conclusion, start: (.started_at | fromdateiso8601), end: (.completed_at | fromdateiso8601)}] as $jobs
+            | "## CI timing",
+              "",
+              "| Job | Result | Seconds |",
+              "| --- | --- | ---: |",
+              ($jobs[] | "| \(.name) | \(.conclusion) | \(.end - .start) |"),
+              "",
+              "- Before (same jobs run one after another): **\([$jobs[] | .end - .start] | add // 0) s**",
+              "- After (parallel wall-clock time): **\(([$jobs[].end] | max // 0) - ([$jobs[].start] | min // 0)) s**"
+          ' >> "$GITHUB_STEP_SUMMARY"
 
   contracts:
     name: Contracts checks
@@ -125,4 +139,4 @@ jobs:
         run: cargo build --target wasm32-unknown-unknown --release
       - name: Test contracts
         run: cargo test
-
+</br>
