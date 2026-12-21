@@ -4,6 +4,7 @@ export * from "./scenario-schema.js";
 export * from "./scenario-loader.js";
 export * from "./scenarios.js";
 export * from "./stellar-gateway.js";
+export * from "./gateway-metrics.js";
 export * from "./stellar-error-interpreter.js";
 export * from "./config.js";
 export * from "./app.js";

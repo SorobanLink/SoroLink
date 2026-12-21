@@ -1,0 +1,44 @@
+name: Stale issues and PRs
+
+on:
+  schedule:
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write # lets the action save its progress between runs
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    name: Mark and close stale items
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/stale@v11
+        with:
+          days-before-issue-stale: 60
+          days-before-issue-close: 7
+          stale-issue-label: stale
+          exempt-issue-labels: "help wanted,pinned"
+          stale-issue-message: >
+            Hi there! This issue has been quiet for 60 days, so we've marked it as
+            stale. If it still matters to you, leave a comment and we'll keep it
+            open; otherwise it will be closed in 7 days. If you'd like to work on
+            it, our [contribution guide](https://github.com/${{ github.repository }}/blob/main/.github/CONTRIBUTING.md)
+            explains how to get started. Thank you for helping improve SoroLink!
+          close-issue-message: >
+            We're closing this issue because it has had no activity since it was
+            marked as stale. If it is still relevant, please comment or open a new
+            issue. Our [contribution guide](https://github.com/${{ github.repository }}/blob/main/.github/CONTRIBUTING.md)
+            has the details. Thank you!
+          days-before-pr-stale: 30
+          days-before-pr-close: -1 # stale PRs are labelled, never closed automatically
+          stale-pr-label: stale
+          stale-pr-message: >
+            Hi there! This pull request has been quiet for 30 days, so we've marked
+            it as stale. Push an update or leave a comment when you're ready to
+            continue, and let us know if you're waiting on a review or need help.
+            Our [contribution guide](https://github.com/${{ github.repository }}/blob/main/.github/CONTRIBUTING.md)
+            covers the review process. Thank you for contributing to SoroLink!

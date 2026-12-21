@@ -1623,6 +1623,8 @@ describe("Collapsible step sections in run report (#14)", () => {
     expect(screen.getByText("00 AVAILABLE")).toBeDefined();
     expect(screen.getByText("No scenarios found")).toBeDefined();
     expect(screen.getByText(/No scenarios match "no-such-scenario"/)).toBeDefined();
+  });
+
   it("renders an accessible, labelled search input above the scenario list", async () => {
     const input = await renderLoaded();
     expect(input.getAttribute("type")).toBe("search");
@@ -1874,5 +1876,286 @@ describe("Scenario list loading skeleton (#18)", () => {
 
     expect(screen.queryAllByTestId("scenario-skeleton")).toHaveLength(0);
     expect(screen.getAllByText("XLM payment").length).toBeGreaterThan(0);
+  });
+});
+
+describe("Run history loading, pagination, and filters (#260, #261, #262, #263)", () => {
+  const historyRun = (overrides: Partial<RunReport> & { id: string }): RunReport => ({
+    ...mockRun,
+    scenarioId: "xlm-payment",
+    ...overrides,
+  });
+
+  const firstPageRuns: RunReport[] = [
+    historyRun({ id: "run-h1", status: "passed", createdAt: "2026-10-16T12:00:00.000Z" }),
+    historyRun({ id: "run-h2", status: "failed", createdAt: "2026-10-16T11:00:00.000Z" }),
+  ];
+
+  const finalPageRuns: RunReport[] = [
+    historyRun({ id: "run-h3", status: "cancelled", createdAt: "2026-10-16T10:00:00.000Z" }),
+  ];
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockSearchParams = new URLSearchParams();
+    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    mockSearchParams = new URLSearchParams();
+  });
+
+  it("loads a bounded page of persisted history when persistence is enabled", async () => {
+    const listRunHistory = vi.spyOn(api, "listRunHistory").mockResolvedValue({
+      items: firstPageRuns,
+      nextCursor: "cursor-page-2",
+      hasMore: true,
+    });
+
+    render(<Dashboard />);
+
+    await waitFor(() => {
+      expect(listRunHistory).toHaveBeenCalled();
+    });
+    const [params] = listRunHistory.mock.calls[0];
+    expect(params?.limit).toBeGreaterThan(0);
+    expect(params?.limit).toBeLessThanOrEqual(50);
+    expect(await screen.findByText("run-h1")).toBeDefined();
+    expect(screen.getByText("run-h2")).toBeDefined();
+  });
+
+  it("shows an explicit empty state when persisted history has no runs", async () => {
+    vi.spyOn(api, "listRunHistory").mockResolvedValue({ items: [], nextCursor: null, hasMore: false });
+
+    render(<Dashboard />);
+
+    expect(await screen.findByText(/No run history/i)).toBeDefined();
+  });
+
+  it("shows an explicit unavailable state when history is disabled", async () => {
+    vi.spyOn(api, "listRunHistory").mockRejectedValue(
+      new api.ApiError("History disabled", "HISTORY_DISABLED", 404),
+    );
+
+    render(<Dashboard />);
+
+    expect(await screen.findByText(/history.*unavailable|unavailable.*history/i)).toBeDefined();
+  });
+
+  it("shows an explicit unavailable state when the history request fails", async () => {
+    vi.spyOn(api, "listRunHistory").mockRejectedValue(new Error("Network Error"));
+
+    render(<Dashboard />);
+
+    expect(await screen.findByText(/history.*unavailable|unavailable.*history/i)).toBeDefined();
+  });
+
+  it("keeps in-memory recent runs available in default mode", async () => {
+    vi.spyOn(api, "listRunHistory").mockResolvedValue({ items: [], nextCursor: null, hasMore: false });
+    vi.spyOn(api, "startRun").mockResolvedValue({ ...mockRun, id: "run-memory", scenarioId: "xlm-payment", status: "passed" });
+
+    render(<Dashboard />);
+    await screen.findAllByText("XLM payment");
+    fireEvent.click(screen.getAllByText("XLM payment")[0]);
+    fireEvent.click(screen.getByRole("button", { name: /Run on Testnet/i }));
+
+    expect(await screen.findByText("run-memory")).toBeDefined();
+  });
+
+  it("paginates forward and backward using the backend cursor contract", async () => {
+    const listRunHistory = vi
+      .spyOn(api, "listRunHistory")
+      .mockResolvedValueOnce({ items: firstPageRuns, nextCursor: "cursor-page-2", hasMore: true })
+      .mockResolvedValueOnce({ items: finalPageRuns, nextCursor: null, hasMore: false })
+      .mockResolvedValueOnce({ items: firstPageRuns, nextCursor: "cursor-page-2", hasMore: true });
+
+    render(<Dashboard />);
+    await screen.findByText("run-h1");
+
+    const nextButton = screen.getByRole("button", { name: /next/i });
+    const prevButton = screen.getByRole("button", { name: /previous/i });
+    expect(prevButton).toBeDisabled();
+
+    fireEvent.click(nextButton);
+    expect(await screen.findByText("run-h3")).toBeDefined();
+    expect(listRunHistory.mock.calls[1][0]?.cursor).toBe("cursor-page-2");
+    expect(screen.getByRole("button", { name: /next/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /previous/i }));
+    expect(await screen.findByText("run-h1")).toBeDefined();
+    expect(listRunHistory.mock.calls[2][0]?.cursor).toBeUndefined();
+  });
+
+  it("shows a loading state while a history page is being fetched", async () => {
+    let resolvePage: (value: api.RunHistoryPage) => void = () => {};
+    vi.spyOn(api, "listRunHistory")
+      .mockResolvedValueOnce({ items: firstPageRuns, nextCursor: "cursor-page-2", hasMore: true })
+      .mockReturnValueOnce(new Promise((resolve) => { resolvePage = resolve; }));
+
+    render(<Dashboard />);
+    await screen.findByText("run-h1");
+
+    fireEvent.click(screen.getByRole("button", { name: /next/i }));
+    expect(await screen.findByText(/Loading/i)).toBeDefined();
+
+    await act(async () => {
+      resolvePage({ items: finalPageRuns, nextCursor: null, hasMore: false });
+    });
+    expect(await screen.findByText("run-h3")).toBeDefined();
+  });
+
+  it("shows a request failure state when loading a history page fails", async () => {
+    vi.spyOn(api, "listRunHistory")
+      .mockResolvedValueOnce({ items: firstPageRuns, nextCursor: "cursor-page-2", hasMore: true })
+      .mockRejectedValueOnce(new Error("Page failed"));
+
+    render(<Dashboard />);
+    await screen.findByText("run-h1");
+
+    fireEvent.click(screen.getByRole("button", { name: /next/i }));
+    expect(await screen.findByText(/Page failed|Couldn't load/i)).toBeDefined();
+  });
+
+  it("preserves sort order and filters when moving between pages", async () => {
+    const listRunHistory = vi
+      .spyOn(api, "listRunHistory")
+      .mockResolvedValueOnce({ items: firstPageRuns, nextCursor: "cursor-page-2", hasMore: true })
+      .mockResolvedValueOnce({ items: finalPageRuns, nextCursor: null, hasMore: false });
+
+    render(<Dashboard />);
+    await screen.findByText("run-h1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Failed" }));
+    await waitFor(() => {
+      expect(listRunHistory.mock.calls.at(-1)?.[0]?.status).toBe("failed");
+    });
+
+    const sortBefore = listRunHistory.mock.calls.at(-1)?.[0]?.sort;
+    fireEvent.click(screen.getByRole("button", { name: /next/i }));
+    await screen.findByText("run-h3");
+
+    const lastParams = listRunHistory.mock.calls.at(-1)?.[0];
+    expect(lastParams?.status).toBe("failed");
+    expect(lastParams?.sort).toBe(sortBefore);
+  });
+
+  it("applies status filters to server history and renders an empty state", async () => {
+    const listRunHistory = vi
+      .spyOn(api, "listRunHistory")
+      .mockResolvedValueOnce({ items: firstPageRuns, nextCursor: null, hasMore: false })
+      .mockResolvedValueOnce({ items: [], nextCursor: null, hasMore: false });
+
+    render(<Dashboard />);
+    await screen.findByText("run-h1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancelled" }));
+
+    await waitFor(() => {
+      expect(listRunHistory.mock.calls.at(-1)?.[0]?.status).toBe("cancelled");
+    });
+    expect(await screen.findByText(/No run history/i)).toBeDefined();
+  });
+
+  it("applies status filters to local history when persistence is unavailable", async () => {
+    vi.spyOn(api, "listRunHistory").mockRejectedValue(
+      new api.ApiError("History disabled", "HISTORY_DISABLED", 404),
+    );
+    vi.spyOn(api, "startRun")
+      .mockResolvedValueOnce({ ...mockRun, id: "run-local-pass", scenarioId: "xlm-payment", status: "passed" })
+      .mockResolvedValueOnce({ ...mockRun, id: "run-local-fail", scenarioId: "xlm-payment", status: "failed" });
+
+    render(<Dashboard />);
+    await screen.findAllByText("XLM payment");
+    fireEvent.click(screen.getAllByText("XLM payment")[0]);
+    fireEvent.click(screen.getByRole("button", { name: /Run on Testnet/i }));
+    await screen.findByText("run-local-pass");
+    fireEvent.click(screen.getByRole("button", { name: /Run on Testnet/i }));
+    await screen.findByText("run-local-fail");
+
+    fireEvent.click(screen.getByRole("button", { name: "Failed" }));
+    expect(screen.getByText("run-local-fail")).toBeDefined();
+    expect(screen.queryByText("run-local-pass")).toBeNull();
+  });
+
+  it("populates the scenario selector from the catalogue and history", async () => {
+    vi.spyOn(api, "listRunHistory").mockResolvedValue({
+      items: [historyRun({ id: "run-other", scenarioId: "missing-trustline" })],
+      nextCursor: null,
+      hasMore: false,
+    });
+
+    render(<Dashboard />);
+    await screen.findByText("run-other");
+
+    const selector = screen.getByRole("combobox", { name: /scenario/i });
+    const options = within(selector).getAllByRole("option").map((option) => option.textContent ?? "");
+    expect(options.some((label) => /XLM payment/i.test(label))).toBe(true);
+    expect(options.some((label) => /Missing trustline/i.test(label))).toBe(true);
+  });
+
+  it("shows a no-match state when the scenario filter matches nothing", async () => {
+    const listRunHistory = vi
+      .spyOn(api, "listRunHistory")
+      .mockResolvedValueOnce({ items: firstPageRuns, nextCursor: null, hasMore: false })
+      .mockResolvedValueOnce({ items: [], nextCursor: null, hasMore: false });
+
+    render(<Dashboard />);
+    await screen.findByText("run-h1");
+
+    const selector = screen.getByRole("combobox", { name: /scenario/i });
+    fireEvent.change(selector, { target: { value: "missing-trustline" } });
+
+    await waitFor(() => {
+      expect(listRunHistory.mock.calls.at(-1)?.[0]?.scenarioId).toBe("missing-trustline");
+    });
+    expect(await screen.findByText(/No run history/i)).toBeDefined();
+  });
+
+  it("restores the scenario filter from the URL without losing the selected run", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-h1&scenarioId=missing-trustline");
+    const listRunHistory = vi.spyOn(api, "listRunHistory").mockResolvedValue({
+      items: firstPageRuns,
+      nextCursor: null,
+      hasMore: false,
+    });
+    vi.spyOn(api, "getRun").mockResolvedValue(firstPageRuns[0]);
+
+    render(<Dashboard />);
+
+    await waitFor(() => {
+      expect(listRunHistory).toHaveBeenCalledWith(
+        expect.objectContaining({ scenarioId: "missing-trustline" }),
+        expect.anything(),
+      );
+    });
+    expect(screen.getByRole("combobox", { name: /scenario/i })).toHaveValue("missing-trustline");
+    expect(await screen.findByText("run-h1")).toBeDefined();
+  });
+
+  it("syncs the scenario filter into the URL while keeping the selected run", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-h1");
+    vi.spyOn(api, "listRunHistory").mockResolvedValue({
+      items: firstPageRuns,
+      nextCursor: null,
+      hasMore: false,
+    });
+    vi.spyOn(api, "getRun").mockResolvedValue(firstPageRuns[0]);
+
+    render(<Dashboard />);
+    await screen.findByText("run-h1");
+
+    fireEvent.change(screen.getByRole("combobox", { name: /scenario/i }), {
+      target: { value: "xlm-payment" },
+    });
+
+    await waitFor(() => {
+      expect(mockReplace).toHaveBeenCalledWith(
+        expect.stringContaining("runId=run-h1"),
+        { scroll: false },
+      );
+    });
+    expect(mockReplace.mock.calls.at(-1)?.[0]).toContain("scenarioId=xlm-payment");
   });
 });

@@ -83,7 +83,13 @@ export async function listScenarios(signal?: AbortSignal): Promise<ScenarioSumma
   return data.items;
 }
 
-export function startRun(scenarioId: string, idempotencyKey?: string): Promise<RunReport> {
+/**
+ * Issue #265: an explicit `scenarioVersion` reproduces a run against an
+ * exact immutable published version instead of always running the latest.
+ * Omitted entirely (not sent as undefined) when not selected, matching the
+ * existing default-to-latest behavior.
+ */
+export function startRun(scenarioId: string, idempotencyKey?: string, scenarioVersion?: string): Promise<RunReport> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (idempotencyKey) {
     headers["idempotency-key"] = idempotencyKey;
@@ -91,12 +97,168 @@ export function startRun(scenarioId: string, idempotencyKey?: string): Promise<R
   return request("/api/backend/api/v1/runs", {
     method: "POST",
     headers,
-    body: JSON.stringify({ scenarioId, inputs: {} }),
+    body: JSON.stringify({ scenarioId, inputs: {}, ...(scenarioVersion ? { scenarioVersion } : {}) }),
   }, isRunReport);
+}
+
+export interface ScenarioVersionSummary {
+  version: number;
+  schemaVersion: 1;
+  contentHash: string;
+  createdAt: string;
+}
+
+function isScenarioVersionSummary(value: unknown): value is ScenarioVersionSummary {
+  return isRecord(value)
+    && isNonNegativeInteger(value.version)
+    && value.schemaVersion === 1
+    && isString(value.contentHash)
+    && isString(value.createdAt);
+}
+
+function isScenarioVersionList(value: unknown): value is { items: ScenarioVersionSummary[] } {
+  return isRecord(value) && Array.isArray(value.items) && value.items.every(isScenarioVersionSummary);
+}
+
+/**
+ * Issue #265: list available immutable published versions for a scenario,
+ * so a user can choose one before starting a run. A 503 (no published
+ * persistence configured) or 404 (scenario unknown) must not be treated as
+ * "no versions available" -- callers should surface the thrown ApiError
+ * rather than silently falling back to latest.
+ */
+export async function listScenarioVersions(scenarioId: string, signal?: AbortSignal): Promise<ScenarioVersionSummary[]> {
+  const data = await request(
+    `/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}/versions`,
+    { signal },
+    isScenarioVersionList,
+  );
+  return data.items;
+}
+
+/**
+ * Issue #264: validate a UTC time-range filter before it's applied. Returns
+ * a clear, actionable message for an end-before-start range rather than
+ * silently swapping the bounds or returning no results.
+ */
+export interface TimeRangeFilter {
+  startUtc?: string;
+  endUtc?: string;
+}
+
+export function validateTimeRange(range: TimeRangeFilter): string | null {
+  if (!range.startUtc || !range.endUtc) return null;
+  const start = Date.parse(range.startUtc);
+  const end = Date.parse(range.endUtc);
+  if (Number.isNaN(start) || Number.isNaN(end)) return "Enter a valid date and time for both the start and end of the range.";
+  if (end < start) return "The end of the range must not be before the start.";
+  return null;
+}
+
+/**
+ * Issue #264: filter a run history list to a UTC time window, keyed on
+ * completedAt (falling back to createdAt for runs with no completion
+ * time, e.g. still in progress). An invalid range (end before start) is
+ * never silently applied -- callers must check validateTimeRange() first.
+ */
+export function filterRunsByTimeRange(runs: RunReport[], range: TimeRangeFilter): RunReport[] {
+  if (validateTimeRange(range) !== null) return runs;
+  const startMs = range.startUtc ? Date.parse(range.startUtc) : -Infinity;
+  const endMs = range.endUtc ? Date.parse(range.endUtc) : Infinity;
+  if (!range.startUtc && !range.endUtc) return runs;
+  return runs.filter((run) => {
+    const timestamp = Date.parse(run.completedAt ?? run.createdAt);
+    if (Number.isNaN(timestamp)) return false;
+    return timestamp >= startMs && timestamp <= endMs;
+  });
+}
+
+/**
+ * Issue #266: export run history as CSV via the backend's existing export
+ * endpoint (format=csv). Distinguishes a genuinely empty export (valid
+ * response, zero data rows) from a request failure -- callers must not
+ * treat a thrown ApiError as if it were an empty-but-successful export.
+ */
+export interface CsvExportResult {
+  filename: string;
+  content: string;
+  rowCount: number;
+}
+
+export async function exportRunHistoryCsv(signal?: AbortSignal): Promise<CsvExportResult> {
+  const response = await fetch("/api/backend/api/v1/runs/export?format=csv", { signal, headers: { accept: "text/csv" } });
+  if (!response.ok) {
+    let message = "Failed to export run history.";
+    try {
+      const data = await response.json();
+      if (isRecord(data) && isRecord(data.error) && typeof data.error.message === "string") message = data.error.message;
+    } catch {
+      // Non-JSON error body; keep the generic message.
+    }
+    throw new ApiError(message, "EXPORT_FAILED", response.status);
+  }
+  const content = await response.text();
+  const dispositionFilename = response.headers.get("content-disposition")?.match(/filename="?([^"]+)"?/)?.[1];
+  const rowCount = Math.max(0, content.split(/\r\n|\n/).filter((line) => line.length > 0).length - 1);
+  return { filename: dispositionFilename ?? `sorolink-run-history-${new Date().toISOString().slice(0, 10)}.csv`, content, rowCount };
 }
 
 export function getRun(runId: string, signal?: AbortSignal): Promise<RunReport> {
   return request(`/api/backend/api/v1/runs/${encodeURIComponent(runId)}`, { signal }, isRunReport);
+}
+
+export type RunHistoryStatusFilter = "passed" | "failed" | "cancelled";
+
+export interface RunHistoryQuery {
+  limit?: number;
+  cursor?: string | null;
+  status?: RunHistoryStatusFilter | null;
+  scenarioId?: string | null;
+}
+
+export interface RunHistoryPage {
+  items: RunReport[];
+  nextCursor: string | null;
+  previousCursor: string | null;
+  /** False when the backend has persistence disabled; absent means enabled. */
+  persistenceEnabled?: boolean;
+}
+
+export const DEFAULT_RUN_HISTORY_LIMIT = 20;
+export const MAX_RUN_HISTORY_LIMIT = 100;
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || isString(value);
+}
+
+function isRunHistoryPage(value: unknown): value is RunHistoryPage {
+  return isRecord(value)
+    && Array.isArray(value.items)
+    && value.items.every(isRunReport)
+    && isNullableString(value.nextCursor)
+    && isNullableString(value.previousCursor)
+    && (value.persistenceEnabled === undefined || typeof value.persistenceEnabled === "boolean");
+}
+
+export function buildRunHistoryUrl(query: RunHistoryQuery = {}): string {
+  const params = new URLSearchParams();
+  const rawLimit = query.limit ?? DEFAULT_RUN_HISTORY_LIMIT;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(Math.max(Math.trunc(rawLimit), 1), MAX_RUN_HISTORY_LIMIT)
+    : DEFAULT_RUN_HISTORY_LIMIT;
+  params.set("limit", String(limit));
+  if (query.cursor) params.set("cursor", query.cursor);
+  if (query.status) params.set("status", query.status);
+  if (query.scenarioId) params.set("scenarioId", query.scenarioId);
+  return `/api/backend/api/v1/runs?${params.toString()}`;
+}
+
+export function listRunHistory(query: RunHistoryQuery = {}, signal?: AbortSignal): Promise<RunHistoryPage> {
+  return request(buildRunHistoryUrl(query), { signal }, isRunHistoryPage);
+}
+
+export function isRunHistoryPersistenceEnabled(page: RunHistoryPage): boolean {
+  return page.persistenceEnabled !== false;
 }
 
 export function cancelRun(runId: string, signal?: AbortSignal): Promise<RunReport> {
@@ -181,7 +343,10 @@ function isStepResult(value: unknown): value is StepResult {
     && (value.ledger === undefined || isNonNegativeInteger(value.ledger))
     && (value.stellarTransactionCode === undefined || isString(value.stellarTransactionCode))
     && (value.stellarOperationCodes === undefined
-      || (Array.isArray(value.stellarOperationCodes) && value.stellarOperationCodes.every(isString)));
+      || (Array.isArray(value.stellarOperationCodes) && value.stellarOperationCodes.every(isString)))
+    && (value.startedAt === undefined || isString(value.startedAt))
+    && (value.completedAt === undefined || isString(value.completedAt))
+    && (value.durationMs === undefined || isNonNegativeInteger(value.durationMs));
 }
 
 function isAssertionResult(value: unknown): value is AssertionResult {
@@ -250,6 +415,117 @@ export function parseReportJson(jsonText: string, maxBytes = MAX_REPORT_FILE_BYT
     throw new Error("Invalid report schema: the file is missing required report fields or contains invalid values.");
   }
   return parsed;
+}
+
+/**
+ * Issue #277: a safe, structured preview of an imported report file --
+ * built only from primitive fields already validated by parseReportJson(),
+ * never from raw/untrusted text, so it can be rendered directly without
+ * risk of injecting markup from the file's contents. Either `report` (on
+ * success) or `error` (on failure) is set, never both.
+ */
+export interface ReportImportPreview {
+  filename: string;
+  valid: boolean;
+  error?: string;
+  summary?: {
+    status: RunStatus;
+    scenarioId: string;
+    scenarioVersion: string;
+    stepCount: number;
+    assertionCount: number;
+  };
+}
+
+export function previewReportImport(filename: string, jsonText: string, maxBytes = MAX_REPORT_FILE_BYTES): ReportImportPreview {
+  try {
+    const report = parseReportJson(jsonText, maxBytes);
+    return {
+      filename,
+      valid: true,
+      summary: {
+        status: report.status,
+        scenarioId: report.scenarioId,
+        scenarioVersion: report.scenarioVersion,
+        stepCount: report.steps.length,
+        assertionCount: report.assertions.length,
+      },
+    };
+  } catch (err) {
+    return { filename, valid: false, error: err instanceof Error ? err.message : "Failed to parse the report file." };
+  }
+}
+
+/**
+ * Issue #278: lifecycle-phase-aware history refresh state, modeled as a
+ * pure reducer so it's independently testable from the component. A
+ * failed refresh never clears the prior history or the user's selected
+ * report -- only a successful refresh replaces the history list, and the
+ * error is always dismissible independently of the next refresh attempt.
+ */
+export interface HistoryRefreshState {
+  runs: RunReport[];
+  selectedRunId: string | null;
+  refreshError: string | null;
+}
+
+export type HistoryRefreshAction =
+  | { type: "refresh-success"; runs: RunReport[] }
+  | { type: "refresh-failure"; message: string }
+  | { type: "dismiss-error" }
+  | { type: "select"; runId: string | null };
+
+export function reduceHistoryRefresh(state: HistoryRefreshState, action: HistoryRefreshAction): HistoryRefreshState {
+  switch (action.type) {
+    case "refresh-success":
+      return { ...state, runs: action.runs, refreshError: null };
+    case "refresh-failure":
+      // Selected report and existing history are intentionally untouched.
+      return { ...state, refreshError: action.message };
+    case "dismiss-error":
+      return { ...state, refreshError: null };
+    case "select":
+      return { ...state, selectedRunId: action.runId };
+    default:
+      return state;
+  }
+}
+
+/**
+ * Issue #276: group a report's steps and assertions by run lifecycle
+ * phase, preserving each item's original relative order within its group
+ * and never reordering across groups (so the grouping is purely a display
+ * concern, not a reinterpretation of the data). Every phase is always
+ * present (possibly empty) so a caller can render a stable set of
+ * sections rather than conditionally omitting ones with no items yet.
+ */
+export type ReportLifecyclePhase = "setup" | "execution" | "verification";
+
+export const REPORT_LIFECYCLE_PHASE_LABELS: Record<ReportLifecyclePhase, string> = {
+  setup: "Setup",
+  execution: "Execution",
+  verification: "Verification",
+};
+
+const SETUP_STEP_TYPES = new Set(["changeTrust"]);
+
+function phaseForStep(step: StepResult): ReportLifecyclePhase {
+  return SETUP_STEP_TYPES.has(step.type) ? "setup" : "execution";
+}
+
+export interface GroupedReportSections {
+  setup: StepResult[];
+  execution: StepResult[];
+  verification: AssertionResult[];
+}
+
+export function groupReportSections(report: Pick<RunReport, "steps" | "assertions">): GroupedReportSections {
+  const setup: StepResult[] = [];
+  const execution: StepResult[] = [];
+  for (const step of report.steps) {
+    (phaseForStep(step) === "setup" ? setup : execution).push(step);
+  }
+  return { setup, execution, verification: [...report.assertions] };
 }
 
 export const ERROR_CATEGORY_LABELS: Record<NonNullable<RunReport["error"]>["category"], string> = {

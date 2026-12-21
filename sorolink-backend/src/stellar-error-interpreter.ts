@@ -387,6 +387,22 @@ export function isStableStellarErrorCode(code: string): boolean {
   return STABLE_STELLAR_ERROR_CODES.has(code);
 }
 
+/** HTTP status Horizon returns when it throttles a client. */
+export const HORIZON_THROTTLED_STATUS = 429;
+
+/**
+ * Recognizes Horizon throttling. The Stellar SDK exposes either the HTTP
+ * response (submissions) or the Horizon problem document (reads) as
+ * `error.response`; both carry the numeric status in `response.status`. Any
+ * other shape is treated as unknown rather than guessed from message text.
+ */
+export function isHorizonThrottlingError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("response" in error)) return false;
+  const { response } = error;
+  return typeof response === "object" && response !== null && "status" in response
+    && response.status === HORIZON_THROTTLED_STATUS;
+}
+
 /**
  * Get developer-friendly interpretation for a Stellar transaction result code.
  */

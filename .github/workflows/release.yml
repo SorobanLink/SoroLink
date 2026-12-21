@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-tag:
+    name: Validate tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require a semantic version tag
+        run: |
+          number='(0|[1-9][0-9]*)'
+          identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          semver="^v${number}\.${number}\.${number}(-${identifier}(\.${identifier})*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+          if [[ ! "$GITHUB_REF_NAME" =~ $semver ]]; then
+            echo "::error title=Invalid release tag::'$GITHUB_REF_NAME' is not a semantic version tag. Use vMAJOR.MINOR.PATCH, for example v1.2.3 or v1.2.3-rc.1."
+            exit 1
+          fi
+
+  ci:
+    name: CI
+    needs: validate-tag
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Create GitHub Release
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Generate changelog from conventional commits
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${GITHUB_SHA}^" 2>/dev/null || true)
+          range="${previous:+${previous}..}${GITHUB_SHA}"
+
+          sections=(breaking feat fix perf refactor docs test build ci chore revert other)
+          declare -A titles=(
+            [breaking]="Breaking changes" [feat]="Features" [fix]="Bug fixes"
+            [perf]="Performance" [refactor]="Refactoring" [docs]="Documentation"
+            [test]="Tests" [build]="Build" [ci]="CI" [chore]="Chores"
+            [revert]="Reverts" [other]="Other changes"
+          )
+          declare -A entries
+          conventional='^([a-z]+)(\(([^)]+)\))?(!)?: (.+)$'
+          breaking_footer='(^|'$'\n'')BREAKING[ -]CHANGE: '
+
+          # Keeps package names such as @types/node from becoming user mentions.
+          zero_width_space=$'\xe2\x80\x8b'
+
+          while IFS= read -r sha; do
+            subject=$(git log -1 --format=%s "$sha")
+            body=$(git log -1 --format=%b "$sha")
+            type=other
+            text=$subject
+            if [[ "$subject" =~ $conventional ]]; then
+              scope=${BASH_REMATCH[3]}
+              bang=${BASH_REMATCH[4]}
+              description=${BASH_REMATCH[5]}
+              if [[ -n "${titles[${BASH_REMATCH[1]}]:-}" ]]; then
+                type=${BASH_REMATCH[1]}
+                text="${scope:+**${scope}:** }${description}"
+              fi
+              if [[ -n "$bang" ]]; then type=breaking; fi
+            fi
+            if [[ "$body" =~ $breaking_footer ]]; then type=breaking; fi
+            text=${text//@/@$zero_width_space}
+            entries[$type]+="- ${text} (${sha:0:7})"$'\n'
+          done < <(git log --no-merges --format=%H "$range")
+
+          {
+            for section in "${sections[@]}"; do
+              if [[ -n "${entries[$section]:-}" ]]; then
+                printf '## %s\n\n%s\n' "${titles[$section]}" "${entries[$section]}"
+              fi
+            done
+            if [[ -n "$previous" ]]; then
+              printf '**Full changelog**: %s/%s/compare/%s...%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$GITHUB_REF_NAME"
+            elif [[ ${#entries[@]} -eq 0 ]]; then
+              echo "No changes recorded."
+            fi
+          } > "$RUNNER_TEMP/changelog.md"
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          # A hyphen before any +build metadata marks a semver pre-release.
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/changelog.md" "${flags[@]}"

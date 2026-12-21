@@ -22,14 +22,16 @@ import type {
 } from "./domain.js";
 import {
   friendbotTimeoutError,
+  horizonRateLimitedError,
   horizonTimeoutError,
   SafeRunError,
   StepTimeoutError,
   withTimeout,
 } from "./errors.js";
-import { interpretOperationCode, interpretTransactionCode, isStellarErrorRetryable, normalizeStellarResultCode } from "./stellar-error-interpreter.js";
+import { interpretOperationCode, interpretTransactionCode, isHorizonThrottlingError, isStellarErrorRetryable, normalizeStellarResultCode } from "./stellar-error-interpreter.js";
 import { isTextMemo } from "./text-memo.js";
 import type { CircuitBreaker } from "./circuit-breaker.js";
+import { GatewayMetrics, type GatewayOperationClass } from "./gateway-metrics.js";
 
 export type { FriendbotRetryConfig };
 
@@ -44,6 +46,8 @@ export interface StellarGatewayOptions {
   clock?: Clock;
   /** Circuit breaker shared by every Horizon call; fast-fails with CIRCUIT_OPEN while open. */
   horizonCircuitBreaker?: CircuitBreaker;
+  /** Aggregate upstream call timings; pass a shared instance to expose them. */
+  metrics?: GatewayMetrics;
 }
 
 /** Issue #83: a clock abstraction so timing tests can avoid real delays. */
@@ -158,6 +162,7 @@ interface StepOutcome {
 export class StellarTestnetGateway implements LedgerGateway {
   readonly #server: Horizon.Server;
   readonly #options: StellarGatewayOptions;
+  readonly #metrics: GatewayMetrics;
 
   constructor(
     horizonUrl: string,
@@ -166,6 +171,7 @@ export class StellarTestnetGateway implements LedgerGateway {
   ) {
     this.#server = new Horizon.Server(horizonUrl);
     this.#options = options;
+    this.#metrics = options.metrics ?? new GatewayMetrics();
   }
 
   async execute(scenario: ValidatedScenario, options: LedgerExecutionOptions = {}): Promise<LedgerExecution> {
@@ -450,7 +456,7 @@ export class StellarTestnetGateway implements LedgerGateway {
 
       let response: Response;
       try {
-        response = await fetchFn(url, { ...(signal && { signal }) });
+        response = await this.#metrics.measure("friendbot_funding", () => fetchFn(url, { ...(signal && { signal }) }));
       } catch (error) {
         if (signal?.aborted) throw error;
         if (attempt >= retryConfig.maxAttempts) {
@@ -505,7 +511,7 @@ export class StellarTestnetGateway implements LedgerGateway {
   >, memo?: string, baseFeeStroops?: number) {
     const buildAndSign = async () => {
       const account = await this.withHorizonRetry(() => this.#server.loadAccount(source.publicKey()), "account loading");
-      const timebounds = await this.withHorizonRetry(() => this.#server.fetchTimebounds(60), "transaction submission");
+      const timebounds = await this.withHorizonRetry(() => this.#server.fetchTimebounds(60), "transaction submission", false);
       const builder = new TransactionBuilder(account, { fee: baseFeeStroops !== undefined ? String(baseFeeStroops) : BASE_FEE, networkPassphrase: Networks.TESTNET, timebounds });
       if (memo !== undefined) builder.addMemo(Memo.text(memo));
       for (const operation of operations) builder.addOperation(operation);
@@ -578,6 +584,8 @@ export class StellarTestnetGateway implements LedgerGateway {
   private async withHorizonRetry<T>(
     operation: () => Promise<T>,
     request: "transaction submission" | "account loading" | "transaction lookup",
+    /** Pass false for calls the SDK normally answers from its cached server time. */
+    measure = true,
   ): Promise<T> {
     const config = {
       maxRetries: Math.max(0, this.#options.horizonRetry?.maxRetries ?? DEFAULT_HORIZON_RETRY_CONFIG.maxRetries),
@@ -588,12 +596,15 @@ export class StellarTestnetGateway implements LedgerGateway {
       random: this.#options.horizonRetry?.random ?? Math.random,
     };
     const sleepFn = this.#options.sleep ?? signalSleep;
+    // Measured inside the breaker so calls rejected by an open circuit are not counted.
+    const operationClass: GatewayOperationClass = request === "transaction submission" ? "transaction_submission" : "horizon_read";
+    const measured = measure ? () => this.#metrics.measure(operationClass, operation) : operation;
     let retries = 0;
 
     while (true) {
       try {
         const breaker = this.#options.horizonCircuitBreaker;
-        return await (breaker ? breaker.execute(operation, isHorizonServiceFailure) : operation());
+        return await (breaker ? breaker.execute(measured, isHorizonServiceFailure) : measured());
       } catch (error) {
         // An open circuit must fail fast — never retry against it.
         if (error instanceof SafeRunError && error.report.code === "CIRCUIT_OPEN") throw error;
@@ -602,6 +613,7 @@ export class StellarTestnetGateway implements LedgerGateway {
           throw error;
         }
         if (retries >= config.maxRetries) {
+          if (isHorizonThrottlingError(error)) throw horizonRateLimitedError(request, retries);
           if (isTimeoutError(error)) throw horizonTimeoutError(request, retries);
           throw new SafeRunError({
             code: "HORIZON_UNAVAILABLE",
@@ -689,6 +701,11 @@ export function normalizeStellarError(error: unknown, failedStepId: string): Saf
     const opSummary = firstOpCode ? ` ${interpretOperationCode(firstOpCode).summary}.` : "";
     const message = `Stellar rejected step ${failedStepId}: ${txInterpretation.summary}.${opSummary}`;
     return new SafeRunError({ code: normalizeStellarResultCode(codes.transactionCode, codes.operationCodes), message, category: "stellar", retryable, failedStepId, stellarTransactionCode: codes.transactionCode, stellarOperationCodes: codes.operationCodes });
+  }
+  if (isHorizonThrottlingError(error)) {
+    const throttled = horizonRateLimitedError("request");
+    throttled.report.failedStepId = failedStepId;
+    return throttled;
   }
   return new SafeRunError({ code: "NETWORK_UNAVAILABLE", message: `Stellar network execution failed during step ${failedStepId}. Internal details were removed.`, category: "network", retryable: true, failedStepId });
 }
