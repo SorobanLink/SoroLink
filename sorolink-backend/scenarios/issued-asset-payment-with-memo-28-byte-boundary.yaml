@@ -1,0 +1,44 @@
+schemaVersion: 1
+id: issued-asset-payment-with-memo-28-byte-boundary
+version: "1.0.0"
+name: Issued-asset payment with 28-byte UTF-8 memo
+description: Send an issued asset with a text memo at the maximum 28-byte UTF-8 boundary and verify it on the confirmed Testnet transaction.
+network: testnet
+accounts:
+  - id: issuer
+    generate: true
+    fund: true
+  - id: recipient
+    generate: true
+    fund: true
+assets:
+  - id: xlm
+    type: native
+  - id: test-usd
+    type: issued
+    code: TESTUSD
+    issuer: issuer
+steps:
+  - id: create-trustline
+    type: changeTrust
+    account: recipient
+    asset: test-usd
+  - id: send-testusd-with-boundary-memo
+    type: payment
+    from: issuer
+    to: recipient
+    asset: test-usd
+    amount: "100"
+    memo: "😀😀😀😀😀😀😀"
+assertions:
+  - type: transactionMemoEquals
+    step: send-testusd-with-boundary-memo
+    memo: "😀😀😀😀😀😀😀"
+  - type: transactionConfirmed
+    step: send-testusd-with-boundary-memo
+  - type: balanceEquals
+    account: recipient
+    asset: test-usd
+    amount: "100"
+  - type: stepSucceeded
+    step: send-testusd-with-boundary-memo
