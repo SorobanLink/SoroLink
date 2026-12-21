@@ -33,6 +33,7 @@ export type ScenarioStep =
 export type ScenarioAssertion =
   | { type: "transactionMemoEquals"; step: string; memo: string }
   | { type: "balanceEquals" | "balanceChangedBy"; account: string; asset: string; amount: string }
+  | { type: "balanceChangedWithin"; account: string; asset: string; min: string; max: string }
   | { type: "stepSucceeded" | "transactionConfirmed"; step: string }
   | { type: "stepFailedWith"; step: string; transactionCode: string; operationCodes: string[] }
   | { type: "trustlineExists" | "trustlineMissing"; account: string; asset: string }
