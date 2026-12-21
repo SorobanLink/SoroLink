@@ -131,6 +131,76 @@ text memo and checks `transactionMemoEquals` against Horizon's confirmed
 transaction. To run just this scenario, set `RUN_STELLAR_SMOKE=1` as above and use
 `npm test -- test/testnet-smoke.test.ts -t payment-with-memo`.
 
+## Deterministic backend tests
+
+Regular CI tests must stay network-independent: no Horizon, Friendbot, or other
+external calls. Live Testnet access is opt-in only (see the smoke test above).
+
+Three seams keep tests deterministic:
+
+- **Ledger gateway boundary** — `LedgerGateway` (`src/domain.ts`) is the only
+  interface the runner uses to touch the ledger. `RunService` and `buildApp`
+  accept any implementation, so tests pass a fake gateway instead of
+  `StellarTestnetGateway` and never open a socket.
+- **Fake clocks** — `StellarGatewayOptions.clock` (`src/stellar-gateway.ts`)
+  injects `monotonicNow`/`isoNow` so step timing is exact; `RunService` takes a
+  `now` function. Use `vi.useFakeTimers()` for timeouts and retention windows.
+- **Mocked network responses** — `StellarGatewayOptions.fetch` and `sleep` let
+  you stub Horizon/Friendbot HTTP responses and backoff delays without real
+  waits or real network traffic.
+
+Passing example (fake gateway, no network):
+
+```ts
+import { describe, it, expect } from "vitest";
+import { RunService } from "./src/run-service.js";
+import { InMemoryRunStore } from "./src/run-store.js";
+import type { LedgerGateway } from "./src/domain.js";
+
+const gateway: LedgerGateway = {
+  async execute() {
+    return {
+      steps: [{ id: "step-1", type: "payment", status: "passed", message: "Done" }],
+      assertions: [],
+    };
+  },
+};
+
+it("completes a run with a fake gateway", async () => {
+  const service = new RunService(new InMemoryRunStore(), gateway, {
+    maxConcurrentRuns: 1,
+    runTimeoutMs: 1000,
+    stepTimeoutMs: 500,
+  });
+  const run = await service.start(scenario, "request-1");
+  expect(run.status).toBe("completed");
+});
+```
+
+Expected-failure example (stubbed error, no network):
+
+```ts
+const failingGateway: LedgerGateway = {
+  async execute() {
+    throw new Error("simulated ledger failure");
+  },
+};
+
+it("records a failed run when the gateway throws", async () => {
+  const service = new RunService(new InMemoryRunStore(), failingGateway, {
+    maxConcurrentRuns: 1,
+    runTimeoutMs: 1000,
+    stepTimeoutMs: 500,
+  });
+  const run = await service.start(scenario, "request-2");
+  expect(run.status).toBe("failed");
+});
+```
+
+Keep all fixtures synthetic: never commit real keys, `.env` files, or
+credentials. See [../.github/CONTRIBUTING.md](../.github/CONTRIBUTING.md) for the
+contribution workflow.
+
 ## Safety
 
 The runner is locked to Stellar Testnet. Scenario Schema v1 accepts only

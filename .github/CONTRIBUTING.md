@@ -21,6 +21,24 @@ work during time-boxed contribution campaigns.
 5. Run the repository's documented check command.
 6. Open a pull request that closes the assigned issue.
 
+## Deterministic backend tests
+
+Regular CI tests must remain network-independent — no Horizon, Friendbot, or
+other external calls. Live Testnet access is opt-in only.
+
+- **Ledger gateway boundary** — `LedgerGateway` (`sorolink-backend/src/domain.ts`)
+  is the only seam the runner uses to reach the ledger. Inject a fake gateway
+  into `RunService`/`buildApp` instead of `StellarTestnetGateway`.
+- **Fake clocks** — inject `StellarGatewayOptions.clock` (`monotonicNow`/`isoNow`)
+  and the `RunService` `now` function, or use `vi.useFakeTimers()`, so timing
+  and timeout tests need no real delays.
+- **Mocked network responses** — stub `StellarGatewayOptions.fetch` and `sleep`
+  to return synthetic Horizon/Friendbot responses and skip backoff waits.
+
+Include one passing and one expected-failure test. Keep fixtures synthetic and
+free of credentials. Full examples and commands are in
+[sorolink-backend/README.md](../sorolink-backend/README.md#deterministic-backend-tests).
+
 ## Pull requests
 
 - Keep one issue per pull request unless a maintainer approves otherwise.
