@@ -14,6 +14,7 @@ import {
   StellarTestnetGateway,
 } from "../src/stellar-gateway.js";
 import { SafeRunError } from "../src/errors.js";
+import { GatewayMetrics } from "../src/gateway-metrics.js";
 
 
 
@@ -102,6 +103,41 @@ describe("Stellar result-code normalization", () => {
 
     const unknownError = normalizeStellarError(horizonError("tx_future_code", ["op_future_code"]), "send-xlm").report;
     expect(unknownError).toMatchObject({ code: "STELLAR_TRANSACTION_FAILED", stellarTransactionCode: "tx_future_code" });
+  });
+});
+
+describe("Horizon throttling normalization", () => {
+  const problem = { type: "https://stellar.org/horizon-errors/rate_limit_exceeded", title: "Rate Limit Exceeded", status: 429, detail: "private upstream detail" };
+
+  it.each([
+    ["the problem document from read calls", problem],
+    ["the HTTP response from submissions", { status: 429, statusText: "Too Many Requests", data: problem }],
+  ])("maps %s to a stable retryable error", (_shape, response) => {
+    const { report } = normalizeStellarError(Object.assign(new Error("HTTP 429"), { response }), "send-xlm");
+
+    expect(report).toEqual({
+      code: "HORIZON_RATE_LIMITED",
+      message: "Horizon request was rate limited. Wait before running the scenario again.",
+      category: "network",
+      retryable: true,
+      horizonStatus: 429,
+      failedStepId: "send-xlm",
+    });
+  });
+
+  it.each([
+    ["a message that only mentions 429", new Error("HTTP 429 Too Many Requests")],
+    ["a string status", { response: { status: "429" } }],
+    ["a missing status", { response: { title: "Rate Limit Exceeded" } }],
+    ["a text response", { response: "Too Many Requests" }],
+    ["another status", { response: { status: 503 } }],
+    ["a null response", { response: null }],
+    ["a non-object error", "429"],
+  ])("keeps %s as a generic network failure", (_shape, error) => {
+    const { report } = normalizeStellarError(error, "send-xlm");
+
+    expect(report.code).toBe("NETWORK_UNAVAILABLE");
+    expect(report).not.toHaveProperty("horizonStatus");
   });
 });
 
@@ -575,13 +611,49 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
 
         await expect(gateway.execute(paymentScenario)).rejects.toMatchObject({
           report: {
-            code: "HORIZON_UNAVAILABLE",
+            code: "HORIZON_RATE_LIMITED",
             message: expect.stringContaining("failed after 3 retries"),
             retryable: true,
+            horizonStatus: 429,
+            failedStepId: "payment",
           },
         });
         expect(submitTransaction).toHaveBeenCalledTimes(4);
         expect(sleep.mock.calls.map(([delay]) => delay)).toEqual([1_000, 2_000, 4_000]);
+      });
+
+      it("records each attempt by operation class without counting retry backoff", async () => {
+        let now = 0;
+        const advance = (ms: number) => { now += ms; };
+        vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (publicKey) => { advance(10); return mockAccount(publicKey); });
+        vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockImplementation(async () => {
+          advance(5);
+          return { minTime: Math.floor(Date.now() / 1_000), maxTime: Math.floor(Date.now() / 1_000) + 60 };
+        });
+        vi.spyOn(Horizon.Server.prototype, "submitTransaction")
+          .mockImplementationOnce(async () => { advance(100); throw horizonResponseError(503); })
+          .mockImplementationOnce(async () => { advance(200); return { hash: "transaction-hash", ledger: 123 } as Horizon.HorizonApi.SubmitTransactionResponse; });
+        const metrics = new GatewayMetrics(() => now);
+        const gateway = new StellarTestnetGateway("https://horizon.example", "https://friendbot.example", {
+          fetch: async () => { advance(40); return new Response(null, { status: 200 }); },
+          horizonRetry: { random: () => 0.5 },
+          sleep: async (ms) => advance(ms),
+          metrics,
+        });
+
+        await gateway.execute({
+          ...paymentScenario,
+          accounts: [
+            { id: "alice", generate: true, fund: true },
+            { id: "bob", generate: true, fund: false },
+          ],
+        });
+
+        expect(metrics.snapshot()).toEqual({
+          friendbot_funding: { count: 1, totalMilliseconds: 40 },
+          horizon_read: { count: 1, totalMilliseconds: 10 },
+          transaction_submission: { count: 2, totalMilliseconds: 300 },
+        });
       });
 
       it("retries account loading up to three times on 503 and states the retry count", async () => {

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `status` filter for run-history exports
+- Resumable run-history exports with signed, expiring cursors (`includeCursor`, `cursor`, `EXPORT_CURSOR_SECRET`)
+- `TRUSTED_PROXIES` setting for rate limiting by client address behind a reverse proxy
+
+### Security
+- CSV run exports neutralize text cells that spreadsheets could evaluate as formulas
+
 ## [0.2.0] - 2026-10-07
 
 ### Added

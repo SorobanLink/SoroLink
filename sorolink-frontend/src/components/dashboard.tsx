@@ -2,8 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import { ApiError, RateLimitError, downloadReport, getRun, getScenario, listScenarios, startRun, type JsonValue, type RunReport, type ScenarioDetail, type ScenarioSummary, type StepResult } from "@/lib/api";
+import { ApiError, RateLimitError, downloadReport, getRun, getScenario, listRunHistory, listScenarios, startRun, type JsonValue, type RunHistoryPage, type RunReport, type ScenarioDetail, type ScenarioSummary, type StepResult } from "@/lib/api";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { clearLocalPreferences } from "@/lib/theme";
 
 const terminalStatuses = new Set(["passed", "failed", "cancelled"]);
 const DEFAULT_TAB_TITLE = "SoroLink – Stellar Testing Dashboard";
@@ -27,6 +28,34 @@ export function getPollingDelay(pollAttempt: number, consecutiveFailures: number
 export type ScenarioFilter = "all" | "xlm" | "issued-asset" | "trustline" | "expected-failure";
 export type SortOrder = "name-asc" | "name-desc" | "id-asc";
 export type ReportFilter = "all" | "failed";
+export type HistoryStatusFilter = "all" | "passed" | "failed" | "cancelled";
+
+export const HISTORY_STATUS_FILTER_OPTIONS: { key: HistoryStatusFilter; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "passed", label: "Passed" },
+  { key: "failed", label: "Failed" },
+  { key: "cancelled", label: "Cancelled" },
+];
+
+const VALID_HISTORY_STATUSES = new Set<string>(HISTORY_STATUS_FILTER_OPTIONS.map((o) => o.key));
+
+function parseHistoryStatus(value: string | null): HistoryStatusFilter {
+  if (value && VALID_HISTORY_STATUSES.has(value)) return value as HistoryStatusFilter;
+  return "all";
+}
+
+/** Apply the status and scenario filters to an in-memory list of runs. */
+export function filterRecentRuns(
+  runs: RunReport[],
+  statusFilter: HistoryStatusFilter,
+  scenarioFilter: string,
+): RunReport[] {
+  return runs.filter((entry) => {
+    if (statusFilter !== "all" && entry.status !== statusFilter) return false;
+    if (scenarioFilter && entry.scenarioId !== scenarioFilter) return false;
+    return true;
+  });
+}
 
 const FAVORITES_STORAGE_KEY = "sorolink:favorite-scenarios";
 
@@ -167,6 +196,49 @@ function parseCategory(value: string | null): ScenarioFilter {
   return "all";
 }
 
+/** Issue #279: an explicit, confirmed action to clear saved dashboard preferences (theme, favorites). */
+export function ClearPreferencesButton() {
+  const [confirming, setConfirming] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+
+  function handleClick() {
+    if (!confirming) {
+      setConfirming(true);
+      setResult(null);
+      return;
+    }
+    const { cleared, unavailable } = clearLocalPreferences();
+    setConfirming(false);
+    if (unavailable) {
+      setResult("Could not clear preferences: browser storage is unavailable.");
+    } else if (cleared.length === 0) {
+      setResult("No saved preferences to clear.");
+    } else {
+      setResult(`Cleared ${cleared.length} saved preference${cleared.length === 1 ? "" : "s"}. Reload to see defaults.`);
+    }
+  }
+
+  return (
+    <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+      <button
+        type="button"
+        className="run-button run-button--secondary"
+        style={{ padding: "8px 14px", minWidth: "auto", fontSize: "12px" }}
+        onClick={handleClick}
+        onBlur={() => setConfirming(false)}
+        data-testid="clear-preferences-button"
+      >
+        {confirming ? "Confirm: clear preferences?" : "Clear saved preferences"}
+      </button>
+      {result && (
+        <span role="status" aria-live="polite" style={{ fontSize: "12px", color: "var(--muted)" }}>
+          {result}
+        </span>
+      )}
+    </div>
+  );
+}
+
 export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { recentRunsLimit?: number } = {}) {
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
   // #6 — Session-scoped recent runs (in memory only; cleared on reload)
@@ -249,6 +321,139 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const runIdParam = searchParams?.get("runId");
+
+  // #260–#263 — Persisted run history state
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<HistoryStatusFilter>(() =>
+    parseHistoryStatus(searchParams?.get("historyStatus") ?? null),
+  );
+  const [historyScenarioFilter, setHistoryScenarioFilter] = useState<string>(
+    () => searchParams?.get("historyScenario") ?? "",
+  );
+  const [historyPage, setHistoryPage] = useState<RunHistoryPage | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyMode, setHistoryMode] = useState<"unknown" | "persisted" | "disabled">("unknown");
+  const [historyCursorStack, setHistoryCursorStack] = useState<Array<string | null>>([null]);
+  const [historyPageIndex, setHistoryPageIndex] = useState(0);
+  const historyRequestRef = useRef(0);
+  const historyPrevStateRef = useRef<{
+    status: HistoryStatusFilter;
+    scenario: string;
+  }>({ status: historyStatusFilter, scenario: historyScenarioFilter });
+
+  // Sync history filters with URL (#263) while preserving runId and other params
+  useEffect(() => {
+    const prev = historyPrevStateRef.current;
+    if (prev.status === historyStatusFilter && prev.scenario === historyScenarioFilter) return;
+    historyPrevStateRef.current = { status: historyStatusFilter, scenario: historyScenarioFilter };
+
+    const newParams = new URLSearchParams(searchParams?.toString() ?? "");
+    if (historyStatusFilter === "all") {
+      newParams.delete("historyStatus");
+    } else {
+      newParams.set("historyStatus", historyStatusFilter);
+    }
+    if (historyScenarioFilter) {
+      newParams.set("historyScenario", historyScenarioFilter);
+    } else {
+      newParams.delete("historyScenario");
+    }
+    router.replace(pathname + (newParams.toString() ? "?" + newParams.toString() : ""), { scroll: false });
+  }, [historyStatusFilter, historyScenarioFilter, pathname, router, searchParams]);
+
+  // Restore history filters from URL on navigation (#263)
+  useEffect(() => {
+    const urlStatus = parseHistoryStatus(searchParams?.get("historyStatus") ?? null);
+    const urlScenario = searchParams?.get("historyScenario") ?? "";
+    setHistoryStatusFilter((prev) => (prev !== urlStatus ? urlStatus : prev));
+    setHistoryScenarioFilter((prev) => (prev !== urlScenario ? urlScenario : prev));
+  }, [searchParams]);
+
+  // Reset pagination when filters change
+  useEffect(() => {
+    setHistoryCursorStack([null]);
+    setHistoryPageIndex(0);
+  }, [historyStatusFilter, historyScenarioFilter]);
+
+  // #260 — Load persisted run history when persistence is enabled
+  useEffect(() => {
+    const cursor = historyCursorStack[historyPageIndex] ?? null;
+    const requestId = ++historyRequestRef.current;
+    const controller = new AbortController();
+
+    setHistoryLoading(true);
+    setHistoryError(null);
+
+    listRunHistory({
+      limit: Math.max(1, recentRunsLimit),
+      cursor,
+      status: historyStatusFilter === "all" ? undefined : historyStatusFilter,
+      scenarioId: historyScenarioFilter || undefined,
+      signal: controller.signal,
+    })
+      .then((page) => {
+        if (requestId !== historyRequestRef.current) return;
+        setHistoryMode("persisted");
+        setHistoryPage(page);
+      })
+      .catch((reason: unknown) => {
+        if (requestId !== historyRequestRef.current) return;
+        if (reason instanceof DOMException && reason.name === "AbortError") return;
+        if (reason instanceof ApiError && (reason.status === 404 || reason.status === 501 || reason.code === "HISTORY_DISABLED" || reason.code === "NOT_IMPLEMENTED")) {
+          setHistoryMode("disabled");
+          setHistoryPage(null);
+          setHistoryError(null);
+          return;
+        }
+        setHistoryMode("disabled");
+        setHistoryPage(null);
+        setHistoryError(readError(reason));
+      })
+      .finally(() => {
+        if (requestId === historyRequestRef.current) setHistoryLoading(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [historyStatusFilter, historyScenarioFilter, historyCursorStack, historyPageIndex, recentRunsLimit]);
+
+  const handleHistoryNext = useCallback(() => {
+    const nextCursor = historyPage?.nextCursor ?? null;
+    if (!nextCursor) return;
+    setHistoryCursorStack((prev) => {
+      const next = prev.slice(0, historyPageIndex + 1);
+      next.push(nextCursor);
+      return next;
+    });
+    setHistoryPageIndex((prev) => prev + 1);
+  }, [historyPage, historyPageIndex]);
+
+  const handleHistoryPrevious = useCallback(() => {
+    if (historyPageIndex <= 0) return;
+    setHistoryPageIndex((prev) => Math.max(0, prev - 1));
+  }, [historyPageIndex]);
+
+  const historyRuns = useMemo(() => {
+    if (historyMode === "persisted" && historyPage) {
+      return historyPage.items;
+    }
+    return filterRecentRuns(recentRuns, historyStatusFilter, historyScenarioFilter);
+  }, [historyMode, historyPage, recentRuns, historyStatusFilter, historyScenarioFilter]);
+
+  const historyScenarioOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of scenarios) map.set(s.id, s.name);
+    for (const entry of recentRuns) {
+      if (!map.has(entry.scenarioId)) map.set(entry.scenarioId, entry.scenarioId);
+    }
+    if (historyPage) {
+      for (const entry of historyPage.items) {
+        if (!map.has(entry.scenarioId)) map.set(entry.scenarioId, entry.scenarioId);
+      }
+    }
+    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+  }, [scenarios, recentRuns, historyPage]);
 
   useEffect(() => {
     function handleOffline() {
@@ -818,6 +1023,7 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
           <span>sorolink</span>
         </a>
         <div className="topbar-actions">
+          <ClearPreferencesButton />
           <ThemeToggle />
           <a className="docs-link" href="https://developers.stellar.org" target="_blank" rel="noreferrer">Docs <ArrowIcon /></a>
         </div>
@@ -1236,10 +1442,22 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
         )}
 
         <RecentRunsPanel
-          runs={recentRuns}
+          runs={historyRuns}
           activeRunId={run?.id ?? null}
           scenarios={scenarios}
           onSelect={handleSelectRecentRun}
+          mode={historyMode}
+          loading={historyLoading}
+          error={historyError}
+          statusFilter={historyStatusFilter}
+          onStatusFilterChange={setHistoryStatusFilter}
+          scenarioFilter={historyScenarioFilter}
+          onScenarioFilterChange={setHistoryScenarioFilter}
+          scenarioOptions={historyScenarioOptions}
+          hasNextPage={historyMode === "persisted" && !!historyPage?.nextCursor}
+          hasPreviousPage={historyMode === "persisted" && historyPageIndex > 0}
+          onNextPage={handleHistoryNext}
+          onPreviousPage={handleHistoryPrevious}
         />
 
         {viewMode === "compare" ? (
@@ -1284,17 +1502,91 @@ function RecentRunsPanel({
   activeRunId,
   scenarios,
   onSelect,
+  mode = "disabled",
+  loading = false,
+  error = null,
+  statusFilter = "all",
+  onStatusFilterChange,
+  scenarioFilter = "",
+  onScenarioFilterChange,
+  scenarioOptions = [],
+  hasNextPage = false,
+  hasPreviousPage = false,
+  onNextPage,
+  onPreviousPage,
 }: {
   runs: RunReport[];
   activeRunId: string | null;
   scenarios: ScenarioSummary[];
   onSelect: (run: RunReport) => void;
+  mode?: "unknown" | "persisted" | "disabled";
+  loading?: boolean;
+  error?: string | null;
+  statusFilter?: HistoryStatusFilter;
+  onStatusFilterChange?: (value: HistoryStatusFilter) => void;
+  scenarioFilter?: string;
+  onScenarioFilterChange?: (value: string) => void;
+  scenarioOptions?: Array<{ id: string; name: string }>;
+  hasNextPage?: boolean;
+  hasPreviousPage?: boolean;
+  onNextPage?: () => void;
+  onPreviousPage?: () => void;
 }) {
+  const isPersisted = mode === "persisted";
+  const filtersActive = statusFilter !== "all" || scenarioFilter !== "";
+
   return (
     <section className="recent-runs" aria-labelledby="recent-runs-heading">
       <h3 id="recent-runs-heading" className="label">Recent runs</h3>
-      {runs.length === 0 ? (
-        <p className="recent-runs__empty">No completed runs yet in this session. Finished runs will appear here.</p>
+
+      <div className="recent-runs__filters" role="group" aria-label="Run history filters">
+        <div className="recent-runs__status-filters" role="group" aria-label="Filter runs by status">
+          {HISTORY_STATUS_FILTER_OPTIONS.map((option) => (
+            <button
+              key={option.key}
+              type="button"
+              className={`filter-pill ${statusFilter === option.key ? "active" : ""}`}
+              aria-pressed={statusFilter === option.key}
+              aria-label={`Show ${option.label.toLowerCase()} runs`}
+              onClick={() => onStatusFilterChange?.(option.key)}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <div className="recent-runs__scenario-filter">
+          <label htmlFor="history-scenario-filter" className="sr-only">Filter runs by scenario</label>
+          <select
+            id="history-scenario-filter"
+            className="sort-select"
+            aria-label="Filter runs by scenario"
+            value={scenarioFilter}
+            onChange={(e) => onScenarioFilterChange?.(e.target.value)}
+          >
+            <option value="">All scenarios</option>
+            {scenarioOptions.map((option) => (
+              <option key={option.id} value={option.id}>{option.name}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {loading ? (
+        <p className="recent-runs__loading" role="status" aria-live="polite" data-testid="history-loading">
+          Loading run history…
+        </p>
+      ) : error ? (
+        <p className="recent-runs__error" role="alert" data-testid="history-error">
+          Run history is unavailable: {error}
+        </p>
+      ) : runs.length === 0 ? (
+        <p className="recent-runs__empty" role="status" data-testid="history-empty">
+          {filtersActive
+            ? "No runs match the selected filters."
+            : isPersisted
+            ? "No persisted runs yet. Finished runs will appear here."
+            : "No completed runs yet in this session. Finished runs will appear here."}
+        </p>
       ) : (
         <ul className="recent-runs__list">
           {runs.map((entry) => {
@@ -1318,6 +1610,29 @@ function RecentRunsPanel({
             );
           })}
         </ul>
+      )}
+
+      {isPersisted && (
+        <div className="recent-runs__pagination" role="group" aria-label="Run history pagination">
+          <button
+            type="button"
+            className="run-button run-button--secondary"
+            aria-label="Previous page of run history"
+            disabled={!hasPreviousPage || loading}
+            onClick={() => onPreviousPage?.()}
+          >
+            Previous
+          </button>
+          <button
+            type="button"
+            className="run-button run-button--secondary"
+            aria-label="Next page of run history"
+            disabled={!hasNextPage || loading}
+            onClick={() => onNextPage?.()}
+          >
+            Next
+          </button>
+        </div>
       )}
     </section>
   );

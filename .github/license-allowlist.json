@@ -1,0 +1,45 @@
+{
+  "allowed": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "BlueOak-1.0.0"
+  ],
+  "exceptions": [
+    {
+      "package": "lightningcss",
+      "license": "MPL-2.0",
+      "devOnly": true,
+      "reason": "Build tool used by Vite and Vitest; not shipped."
+    },
+    {
+      "package": "lightningcss-*",
+      "license": "MPL-2.0",
+      "devOnly": true,
+      "reason": "Platform binaries of lightningcss; not shipped."
+    },
+    {
+      "package": "@img/sharp-libvips-*",
+      "license": "LGPL-3.0-or-later",
+      "reason": "Optional Next.js image library, used unmodified as a separate shared library."
+    },
+    {
+      "package": "@img/sharp-win32-*",
+      "license": "Apache-2.0 AND LGPL-3.0-or-later",
+      "reason": "Windows build of sharp that bundles the libvips shared library."
+    },
+    {
+      "package": "@img/sharp-wasm32",
+      "license": "Apache-2.0 AND LGPL-3.0-or-later AND MIT",
+      "reason": "WebAssembly build of sharp that bundles libvips."
+    },
+    {
+      "package": "caniuse-lite",
+      "license": "CC-BY-4.0",
+      "reason": "Browser support data used by Next.js; requires attribution only."
+    }
+  ]
+}

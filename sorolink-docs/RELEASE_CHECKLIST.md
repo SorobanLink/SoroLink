@@ -123,7 +123,12 @@ When multiple packages are released together:
 2. Update frontend and CLI to depend on the new backend version
 3. Release frontend and CLI in parallel (they have no interdependencies)
 4. Update root `CHANGELOG.md` with all coordinated changes
-5. Create a monorepo release tag: `release-vX.Y.Z` (for major updates)
+5. Push a monorepo release tag: `vX.Y.Z`
+
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`. It rejects tags that
+are not valid semantic versions, runs the full CI workflow on the tagged commit,
+and creates a GitHub Release whose notes are generated from the conventional
+commit messages since the previous `v*` tag. It does not publish to npm.
 
 ---
 
@@ -144,4 +149,4 @@ When multiple packages are released together:
 - Frontend must be tested end-to-end on Testnet before deployment.
 - CLI must work offline (no network calls) for help, list (from bundled scenarios), and validate commands.
 - Versions follow semantic versioning (MAJOR.MINOR.PATCH).
-- Tags use package-prefixed format for clarity: `backend-vX.Y.Z`, `frontend-vX.Y.Z`, `cli-vX.Y.Z`.
+- Tags use package-prefixed format for clarity: `backend-vX.Y.Z`, `frontend-vX.Y.Z`, `cli-vX.Y.Z`. Coordinated monorepo releases use `vX.Y.Z`.

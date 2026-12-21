@@ -1,5 +1,7 @@
 import { scenarioSchemaV1, semverVersion } from "./scenario-schema.js";
 import { runReportSchemaV1 } from "./report-schema.js";
+import { RUN_STATUSES } from "./domain.js";
+import { EXPORT_CURSOR_MAX_LENGTH } from "./run-export.js";
 
 const runRequestSchema = {
   type: "object",
@@ -141,11 +143,23 @@ export function openApiDocument() {
       "/api/v1/runs/export": {
         get: {
           operationId: "exportRuns",
-          description: "Streams all retained persistent run reports. JSON returns the full reports; CSV returns runId, scenarioId, status, createdAt, completedAt, and durationMs.",
-          parameters: [{ name: "format", in: "query", required: false, schema: { type: "string", enum: ["json", "csv"], default: "json" } }],
+          description: [
+            "Streams retained persistent run reports, oldest first. JSON returns the full reports; CSV returns runId, scenarioId, status, createdAt, completedAt, and durationMs.",
+            "CSV text cells that spreadsheet software could evaluate as formulas are prefixed with an apostrophe.",
+            "With includeCursor=true, every JSON item and CSV row also carries an opaque exportCursor.",
+            "To resume an interrupted export, pass the exportCursor of the last complete row as cursor with the same status filter.",
+            "Cursors expire RUN_RETENTION_MS after they are issued and, unless EXPORT_CURSOR_SECRET is configured, when the server restarts.",
+          ].join(" "),
+          parameters: [
+            { name: "format", in: "query", required: false, schema: { type: "string", enum: ["json", "csv"], default: "json" } },
+            { name: "status", in: "query", required: false, description: "Export only runs with this status. Omit to export every status.", schema: { type: "string", enum: RUN_STATUSES } },
+            { name: "includeCursor", in: "query", required: false, description: "Add an exportCursor to every JSON item or CSV row.", schema: { type: "string", enum: ["true", "false"], default: "false" } },
+            { name: "cursor", in: "query", required: false, description: "Resume after the row that carried this exportCursor.", schema: { type: "string", minLength: 1, maxLength: EXPORT_CURSOR_MAX_LENGTH } },
+          ],
           responses: {
-            "200": { description: "Streamed run export", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/RunReport" } } }, "text/csv": { schema: { type: "string" } } } },
-            "400": { description: "Invalid export format", ...apiErrorContent },
+            "200": { description: "Streamed run export", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/RunExportItem" } } }, "text/csv": { schema: { type: "string" } } } },
+            "400": { description: "INVALID_REQUEST — invalid format, status, or includeCursor, or unknown query parameter; or INVALID_EXPORT_CURSOR — malformed or tampered cursor, or one issued for a different status filter", ...apiErrorContent },
+            "410": { description: "EXPORT_CURSOR_EXPIRED — restart the export without a cursor", ...apiErrorContent },
             "501": { description: "Persistent run history is not enabled", ...apiErrorContent },
           },
         },
@@ -274,6 +288,40 @@ export function openApiDocument() {
           },
         },
       },
+      "/api/v1/runs/{runId}/events": {
+        get: {
+          operationId: "streamRunEvents",
+          summary: "Stream run status updates over server-sent events",
+          description: [
+            "Opt-in server-sent events (SSE) stream for a single run (issue #236).",
+            "Responds with `Content-Type: text/event-stream` and `Cache-Control: no-cache`.",
+            "Each event carries only sanitized run status and step evidence; generated keys and raw upstream responses are never included.",
+            "Event names and payloads:",
+            "`run` — a sanitized run status snapshot (`{ runId, status, steps, updatedAt }`), sent immediately on connect and whenever the run status or step evidence changes.",
+            "`done` — sent once when the run reaches a terminal status (`passed`, `failed`, or `cancelled`), carrying the same sanitized snapshot shape as `run`.",
+            "`timeout` — sent when the configured stream timeout elapses before the run reaches a terminal status.",
+            "The stream is closed after a terminal status (`done`), on client disconnect, or when the configured timeout elapses.",
+            "Returns 404 when the run does not exist.",
+          ].join(" "),
+          parameters: [{ name: "runId", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+          responses: {
+            "200": {
+              description: "Server-sent event stream of sanitized run status updates.",
+              content: {
+                "text/event-stream": {
+                  schema: { type: "string" },
+                  description: "SSE frames with event names `run`, `done`, and `timeout`. Payloads contain only sanitized run status and step evidence.",
+                },
+              },
+              headers: {
+                "Cache-Control": { schema: { type: "string" }, description: "no-cache — the stream must not be cached." },
+                "Connection": { schema: { type: "string" }, description: "keep-alive while the stream is open." },
+              },
+            },
+            "404": { description: "Not found", ...apiErrorContent },
+          },
+        },
+      },
     },
     components: {
       schemas: {
@@ -312,6 +360,12 @@ export function openApiDocument() {
             contentHash: { type: "string" },
             issues: { type: "array", items: { $ref: "#/components/schemas/ValidationIssue" } },
           },
+        },
+        RunExportItem: {
+          ...runReportSchemaV1,
+          $id: "https://sorolink.dev/schemas/run-export-item-v1.json",
+          description: "Run report, plus an exportCursor when the export was requested with includeCursor=true.",
+          properties: { ...runReportSchemaV1.properties, exportCursor: { type: "string", maxLength: EXPORT_CURSOR_MAX_LENGTH } },
         },
         StellarErrorCode: {
           type: "string",

@@ -49,6 +49,110 @@ reselects whatever remains eligible. The operator script prints the deleted
 (or eligible) count and exits nonzero with a redacted error if the database
 is unreachable or the login lacks `sorolink_maintenance` membership.
 
+## Run-history retention and pruning operations
+
+This section is the operator runbook for the retention contract summarized
+above. It applies only when `RUN_PERSISTENCE_ENABLED=true` and
+`PERSISTENCE_MODE=published`; in-memory reports are never pruned.
+
+### Hidden versus physically deleted
+
+Two distinct states exist for an expired report, and operators must not confuse
+them:
+
+- **Hidden** — the report is past the `RUN_RETENTION_MS` cutoff, so
+  `PostgresRunStore` and the API (`GET /api/v1/runs/{runId}/report`, the run
+  listing, and `GET /api/v1/runs/export`) stop returning it. The row is still in
+  `runs` with its `run_steps` and `assertion_results` children. Hiding is
+  automatic and happens on read; it deletes nothing.
+- **Physically deleted** — the row and its children are removed by an explicit
+  prune. Only terminal runs (`passed`/`failed`) are eligible; `queued` and
+  `running` rows are never pruned, so an in-flight run cannot lose its evidence.
+
+The **hard cleanup floor** is 30 days, enforced by the `guard_run_cleanup`
+trigger from migration 001 and independent of configuration. A run is deleted
+only when it is terminal, past the configured `RUN_RETENTION_MS` cutoff, *and*
+older than 30 days. Setting `RUN_RETENTION_MS` below 30 days therefore shortens
+what reads return but never shortens physical retention: runs between the
+retention cutoff and the floor stay hidden until they age past the floor and a
+later prune removes them. Raising `RUN_RETENTION_MS` above 30 days makes the
+configured cutoff the binding limit.
+
+### Safe pruning procedure
+
+Pruning is never automatic. Nothing in the backend, worker, or scheduler calls
+it; it runs only when an operator invokes it. Run all commands from
+`sorolink-backend/`.
+
+1. **Confirm the target and the retention window.** Check `RUN_RETENTION_MS`
+   for the environment you are pruning and confirm you are pointed at the
+   intended database. Use a dedicated maintenance login, never the application
+   or migration credential.
+2. **Dry run first.** A dry run reports the eligible count and deletes nothing:
+
+   ```sh
+   npm run prune:runs -- --dry-run
+   ```
+
+   The script prints `<n> run report(s) eligible for pruning.` and exits `0`.
+   Compare the count against your expectation before deleting anything.
+3. **Prune in bounded batches.** Each batch is one transaction, so a large
+   backlog never accumulates in a single transaction:
+
+   ```sh
+   npm run prune:runs -- --batch-size=100
+   ```
+
+   `--batch-size=N` must be a positive integer; the default is `100`. The script
+   prints `<n> run report(s) pruned.` and exits `0`.
+4. **Verify the audit evidence.** Every deleted run has one `cleanup_audit` row
+   written before its DELETE, in the same transaction:
+
+   ```sh
+   psql "$DATABASE_MAINTENANCE_URL" -X -v ON_ERROR_STOP=1 \
+     -c "SELECT cleanup_id, action, target_table, target_id, created_at FROM cleanup_audit WHERE action = 'delete_run' ORDER BY created_at DESC LIMIT 20"
+   ```
+
+   `cleanup_audit` is readable only by the maintenance role; the application and
+   worker roles cannot read or write it.
+
+### Required role and credentials
+
+The prune must run as a login granted the `sorolink_maintenance` group role
+(created by `database/bootstrap-roles.sql`). Each batch sets the
+transaction-local `sorolink.cleanup_mode=on` and a fresh `sorolink.cleanup_id`
+that the `guard_run_cleanup` trigger requires; without maintenance membership
+the trigger rejects the DELETE. The script loads configuration with
+`PERSISTENCE_MODE=published` and reads `DATABASE_URL`, so point that variable at
+the maintenance login for the duration of the command only:
+
+```sh
+DATABASE_URL="$DATABASE_MAINTENANCE_URL" npm run prune:runs -- --dry-run
+```
+
+Never commit a maintenance URL, and never reuse the migration or application
+credential for pruning. Connection strings and credentials are redacted from
+any error the script logs.
+
+### Failure recovery
+
+Batches commit atomically and the loop stops at the first failing batch, so a
+partial prune is safe:
+
+- Already-committed batches stay deleted, each with its `cleanup_audit` row.
+- The failing batch rolls back entirely; no partial batch is left behind.
+- Rerunning the same command is idempotent — it reselects whatever remains
+  eligible and continues from there.
+
+Exit code `2` means the prune failed (for example the database is unreachable or
+the login lacks `sorolink_maintenance` membership). Fix the cause, then rerun
+the dry run to confirm the remaining eligible count before pruning again. Do not
+delete `cleanup_audit` rows or disable the trigger to work around a failure.
+
+See [Database roles](#database-roles) for the role model and
+[Backup and restore rehearsal](#backup-and-restore-rehearsal) for the disposable
+local rehearsal that exercises these commands without touching a live database.
+
 ## Identity and immutability
 
 `scenarios.id` is a server UUID. Bundled/operator scenarios alone have a unique
@@ -171,7 +275,7 @@ Published scenario versions are durable in `published` mode. Run reports are
 in-memory by default; `RUN_PERSISTENCE_ENABLED=true` with `PERSISTENCE_MODE=published`
 stores reports in PostgreSQL and enables the streamed
 `GET /api/v1/runs/export?format=json|csv` endpoint. Exports honor
-`RUN_RETENTION_MS`. This rehearsal verifies database contents, not
+`RUN_RETENTION_MS`, can be filtered by status, and can be resumed with a cursor (see [API.md](API.md#export-run-history)). This rehearsal verifies database contents, not
 durable execution, worker leases, or restart/resume behavior; that planned work is
 tracked in [#21](https://github.com/SoroLinkorg/SoroLink/issues/21).
 
