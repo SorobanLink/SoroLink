@@ -519,17 +519,20 @@ export class StellarTestnetGateway implements LedgerGateway {
       transaction.sign(source);
       return transaction;
     };
-    const transaction = await buildAndSign();
-    try {
-      return await this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
-    } catch (error) {
-      // tx_bad_seq: sequence number conflict under concurrent runs; refresh and retry once
-      const codes = extractStellarResultCodes(error);
-      if (codes?.transactionCode === "tx_bad_seq") {
-        const retryTx = await buildAndSign();
-        return this.withHorizonRetry(() => this.#server.submitTransaction(retryTx), "transaction submission");
+    // Issue #317: tx_bad_seq means the sequence number was consumed by a
+    // concurrent transaction. Rebuild with a fresh sequence and retry, but
+    // bound the number of rebuilds so a persistent conflict cannot loop.
+    const maxSequenceRetries = Math.max(0, this.#options.sequenceConflictRetry?.maxRetries ?? DEFAULT_SEQUENCE_CONFLICT_RETRY_CONFIG.maxRetries);
+    let sequenceRetries = 0;
+    while (true) {
+      const transaction = await buildAndSign();
+      try {
+        return await this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
+      } catch (error) {
+        const codes = extractStellarResultCodes(error);
+        if (codes?.transactionCode !== "tx_bad_seq" || sequenceRetries >= maxSequenceRetries) throw error;
+        sequenceRetries += 1;
       }
-      throw error;
     }
   }
 
