@@ -2,21 +2,23 @@ import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type { AppConfig } from "./config.js";
-import type { LedgerGateway, RunReport, ValidatedScenario } from "./domain.js";
+import { RUN_STATUSES, type LedgerGateway, type RunReport, type RunStatus, type ValidatedScenario } from "./domain.js";
 import { RunCapacityError, RunAlreadyTerminalError, RunNotFoundError } from "./errors.js";
 import { DatabaseUnavailableError } from "./database.js";
 import { openApiDocument } from "./openapi.js";
 import { FixedWindowRateLimiter } from "./rate-limiter.js";
 import { RunService, type RunLifecycleLogger } from "./run-service.js";
-import { InMemoryRunStore, type RunExportRow, type RunHistoryCursor, type RunHistoryFilter } from "./run-store.js";
+import { csvRunExport, EXPORT_CURSOR_MAX_LENGTH, ExportCursorCodec, jsonRunExport, type RowCursor } from "./run-export.js";
+import { InMemoryRunStore, type RunExportPosition, type RunExportRow, type RunHistoryCursor, type RunHistoryFilter } from "./run-store.js";
 import { parseScenario, prepareScenario, parseScenarioSchemaOnly, prepareScenarioSchemaOnly, canonicalJson } from "./scenario-loader.js";
 import { scenarioSchemaV1, ScenarioValidationError, semverVersion } from "./scenario-schema.js";
 import { createScenarioRegistry } from "./scenarios.js";
 import { StellarTestnetGateway } from "./stellar-gateway.js";
 import { PersistenceCoordinator } from "./persistence.js";
 import { ScenarioIntegrityError } from "./published-scenarios.js";
-import { IdempotencyStore } from "./idempotency-store.js";
+import { IdempotencyStore, PostgresIdempotencyStore, type IdempotencyBackend } from "./idempotency-store.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
+import { GATEWAY_OPERATION_CLASSES, GatewayMetrics } from "./gateway-metrics.js";
 
 export type AppInstance = FastifyInstance & { runs: RunService; horizonCircuit: CircuitBreaker };
 
@@ -70,6 +72,8 @@ interface BuildAppOptions {
   clock?: () => number;
   /** Shared Horizon circuit breaker; one is created from config when omitted. */
   horizonCircuit?: CircuitBreaker;
+  /** Shared gateway timing aggregates; created when omitted. */
+  gatewayMetrics?: GatewayMetrics;
   /** Overrides for /ready dependency probes (used by tests to avoid real I/O). */
   readinessChecks?: { horizon?: ReadinessCheck; database?: ReadinessCheck };
 }
@@ -144,7 +148,12 @@ const exportQuerySchema = {
 const runExportQuerySchema = {
   type: "object",
   additionalProperties: false,
-  properties: { format: { type: "string", enum: ["json", "csv"], default: "json" } },
+  properties: {
+    format: { type: "string", enum: ["json", "csv"], default: "json" },
+    status: { type: "string", enum: RUN_STATUSES },
+    includeCursor: { type: "string", enum: ["true", "false"] },
+    cursor: { type: "string", minLength: 1, maxLength: EXPORT_CURSOR_MAX_LENGTH },
+  },
 } as const;
 
 const validateQuerySchema = {
@@ -175,6 +184,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     requestIdLogLabel: "requestId",
     genReqId: (request) => incomingRequestId(request.headers["x-request-id"]) ?? randomUUID(),
     bodyLimit: options.config.bodyLimitBytes,
+    // X-Forwarded-For only influences request.ip when the peer is a configured proxy.
+    trustProxy: options.config.trustedProxies?.length ? options.config.trustedProxies : false,
     ajv: { customOptions: { removeAdditional: false } },
   });
   app.addHook("onRequest", async (request, reply) => {
@@ -193,13 +204,16 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   app.addHook("onReady", async () => persistence.initialize());
   app.addHook("onClose", async () => persistence.close());
   const limiter = new FixedWindowRateLimiter(options.config.rateLimitWindowMs);
+  const exportCursors = new ExportCursorCodec(options.config.runRetentionMs, options.config.exportCursorSecret, clock);
 
   // Idempotency store shared across both run-creation endpoints (issue #72).
   // RunService.start returns Promise<RunReport>, so T = RunReport.
-  const idempotency = new IdempotencyStore<RunReport>(
-    IDEMPOTENCY_MAX_ENTRIES,
-    IDEMPOTENCY_RETENTION_MS,
-  );
+  // Issue #234: when run persistence is enabled, records are stored in
+  // PostgreSQL so retries deduplicate across restarts and replicas. The
+  // in-memory store is kept unchanged when persistence is disabled.
+  const idempotency: IdempotencyBackend<RunReport> = persistence.runStore
+    ? new PostgresIdempotencyStore<RunReport>(persistence.runStore, IDEMPOTENCY_RETENTION_MS)
+    : new IdempotencyStore<RunReport>(IDEMPOTENCY_MAX_ENTRIES, IDEMPOTENCY_RETENTION_MS);
 
   // Graceful shutdown gate: once draining starts, refuse new work. /health
   // stays answerable so orchestrators see the process as alive while it drains.
@@ -226,9 +240,11 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     ...(options.config.horizonCircuitCooldownMs !== undefined && { cooldownMs: options.config.horizonCircuitCooldownMs }),
     now: clock,
   });
+  const gatewayMetrics = options.gatewayMetrics ?? new GatewayMetrics();
   const ledger = options.ledger ?? new StellarTestnetGateway(options.config.horizonUrl, options.config.friendbotUrl, {
     fundingConcurrency: options.config.maxConcurrentFriendbotRequests,
     horizonCircuitBreaker: horizonCircuit,
+    metrics: gatewayMetrics,
   });
   const runs = new RunService(persistence.runStore ?? new InMemoryRunStore(options.config.maxStoredRuns, options.config.runRetentionMs, clock), ledger, {
     maxConcurrentRuns: options.config.maxConcurrentRuns, runTimeoutMs: options.config.runTimeoutMs, stepTimeoutMs: options.config.stepTimeoutMs,
@@ -261,6 +277,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
         "# TYPE sorolink_run_duration_seconds_count counter",
         `sorolink_run_duration_seconds_count ${metrics.runDuration.count}`,
         ...circuitMetrics(horizonCircuit),
+        ...gatewayTimingMetrics(gatewayMetrics),
         "",
       ].join("\n");
       return reply
@@ -389,11 +406,11 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       }
     }
 
-    // Idempotency (issue #72).
+    // Idempotency (issue #72, #234).
     const idempotencyKey = extractIdempotencyKey(request.headers["idempotency-key"]);
     if (idempotencyKey) {
       const fingerprint = requestFingerprint({ scenarioId, scenarioVersion });
-      const outcome = idempotency.insert(idempotencyKey, fingerprint, () => runs.start(scenario, request.id));
+      const outcome = await idempotency.insert(idempotencyKey, fingerprint, () => runs.start(scenario, request.id));
       if (outcome.status === "conflict") {
         return reply.code(409).send(apiError("IDEMPOTENCY_CONFLICT", "The Idempotency-Key was already used with a different request body.", request.id));
       }
@@ -411,13 +428,13 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   app.post("/api/v1/runs/definitions", async (request, reply) => {
     const scenario = submittedScenario(request.body, request.headers["content-type"]);
 
-    // Idempotency (issue #72).
+    // Idempotency (issue #72, #234).
     const idempotencyKey = extractIdempotencyKey(request.headers["idempotency-key"]);
     if (idempotencyKey) {
       // The canonical fingerprint covers the entire definition so any field
       // change produces a different fingerprint.
       const fingerprint = requestFingerprint(scenario);
-      const outcome = idempotency.insert(idempotencyKey, fingerprint, () => runs.start(scenario, request.id));
+      const outcome = await idempotency.insert(idempotencyKey, fingerprint, () => runs.start(scenario, request.id));
       if (outcome.status === "conflict") {
         return reply.code(409).send(apiError("IDEMPOTENCY_CONFLICT", "The Idempotency-Key was already used with a different request body.", request.id));
       }
@@ -523,7 +540,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
 
   // ── Issue #41: bulk run export (CSV/JSON) ───────────────────────────────────
-  app.get<{ Querystring: { format?: "json" | "csv" } }>("/api/v1/runs/export", { schema: { querystring: runExportQuerySchema } }, async (request, reply) => {
+  app.get<{ Querystring: { format?: "json" | "csv"; status?: RunStatus; includeCursor?: "true" | "false"; cursor?: string } }>("/api/v1/runs/export", { schema: { querystring: runExportQuerySchema } }, async (request, reply) => {
     if (!persistence.runStore) {
       return reply.code(501).send(apiError(
         "PERSISTENCE_REQUIRED",
@@ -531,15 +548,32 @@ export function buildApp(options: BuildAppOptions): AppInstance {
         request.id,
       ));
     }
-    const format = request.query.format ?? "json";
+    const { format = "json", status, cursor } = request.query;
+    let after: RunExportPosition | undefined;
+    if (cursor !== undefined) {
+      const decoded = exportCursors.decode(cursor, status);
+      if (!decoded.ok) {
+        if (decoded.reason === "expired") return reply.code(410).send(apiError("EXPORT_CURSOR_EXPIRED", "The export cursor has expired. Restart the export without a cursor.", request.id));
+        return reply.code(400).send(apiError(
+          "INVALID_EXPORT_CURSOR",
+          decoded.reason === "status-mismatch" ? "The export cursor was issued for a different status filter." : "The export cursor is invalid.",
+          request.id,
+        ));
+      }
+      after = decoded.position;
+    }
+    const rows = persistence.runStore.exportRows({ ...(status && { status }), ...(after && { after }) });
+    const rowCursor: RowCursor | undefined = request.query.includeCursor === "true"
+      ? (row) => exportCursors.encode(row.position, status)
+      : undefined;
     reply.header("content-disposition", `attachment; filename=sorolink-runs.${format}`);
     if (format === "csv") {
       reply.type("text/csv; charset=utf-8");
-      const stream = Readable.from(csvRunExport(persistence.runStore.exportRows()));
+      const stream = Readable.from(csvRunExport(rows, rowCursor));
       return reply.send(stream);
     }
     reply.type("application/json; charset=utf-8");
-    const stream = Readable.from(jsonRunExport(persistence.runStore.exportRows()));
+    const stream = Readable.from(jsonRunExport(rows, rowCursor));
     return reply.send(stream);
   });
 
@@ -554,6 +588,64 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     if (run.status !== "passed" && run.status !== "failed" && run.status !== "cancelled") return reply.code(409).send(apiError("RUN_NOT_COMPLETE", "The requested run is not complete.", request.id));
     reply.header("content-disposition", `attachment; filename=sorolink-run-${run.id}.json`);
     return sendConditionalRunReport(request, reply, withRetentionMetadata(run, options.config.runRetentionMs));
+  });
+
+  // ── Issue #236: opt-in server-sent events for a single run ────────────────
+  // Event names and payloads:
+  //   event: status  → { runId, status, updatedAt, steps: [{ name, status, evidence? }] }
+  //   event: done    → { runId, status } (sent immediately before the stream closes)
+  // Only sanitized status and step evidence are emitted; generated keys and
+  // raw upstream responses are never included. The stream closes on terminal
+  // status, client disconnect, or the configured timeout.
+  app.get<{ Params: { runId: string } }>("/api/v1/runs/:runId/events", async (request, reply) => {
+    const runId = request.params.runId;
+    const initial = await runs.get(runId);
+    if (!initial) return reply.code(404).send(apiError("RUN_NOT_FOUND", "The requested run does not exist.", request.id));
+
+    reply
+      .header("Content-Type", "text/event-stream; charset=utf-8")
+      .header("Cache-Control", "no-cache, no-transform")
+      .header("Connection", "keep-alive")
+      .header("X-Accel-Buffering", "no");
+
+    const timeoutMs = options.config.sseTimeoutMs ?? SSE_DEFAULT_TIMEOUT_MS;
+    const raw = reply.raw;
+    raw.flushHeaders?.();
+
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
+
+    const writeEvent = (event: string, payload: unknown) => {
+      if (closed) return;
+      raw.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearTimeout(timer);
+      unsubscribe?.();
+      raw.end();
+    };
+    const emit = (run: RunReport) => {
+      const sanitized = sanitizeRunForStream(run);
+      writeEvent("status", sanitized);
+      if (isTerminalStatus(run.status)) {
+        writeEvent("done", { runId: run.id, status: run.status });
+        finish();
+      }
+    };
+
+    request.raw.on("close", finish);
+    request.raw.on("aborted", finish);
+    timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+
+    emit(initial);
+    if (closed) return reply;
+
+    unsubscribe = runs.subscribe(runId, (run) => emit(run));
+    return reply;
   });
 
   // ── Issue #40: run cancellation endpoint ──────────────────────────────────
@@ -648,6 +740,18 @@ function circuitMetrics(breaker: CircuitBreaker): string[] {
   ];
 }
 
+function gatewayTimingMetrics(metrics: GatewayMetrics): string[] {
+  const snapshot = metrics.snapshot();
+  return [
+    "# HELP sorolink_gateway_operation_duration_seconds Duration of upstream gateway calls by fixed operation class, excluding retry backoff.",
+    "# TYPE sorolink_gateway_operation_duration_seconds summary",
+    ...GATEWAY_OPERATION_CLASSES.flatMap((operation) => [
+      `sorolink_gateway_operation_duration_seconds_sum{operation="${operation}"} ${snapshot[operation].totalMilliseconds / 1_000}`,
+      `sorolink_gateway_operation_duration_seconds_count{operation="${operation}"} ${snapshot[operation].count}`,
+    ]),
+  ];
+}
+
 // ── Issue #69: deterministic ETag for catalogue responses ─────────────────
 /**
  * Produce a deterministic ETag for the given catalogue items.
@@ -663,13 +767,61 @@ function catalogueETag(items: { id: string; version: string; contentHash: string
   return `"${digest}"`;
 }
 
+/** Issue #236: default SSE stream lifetime when no timeout is configured. */
+const SSE_DEFAULT_TIMEOUT_MS = 30_000;
+
+function isTerminalStatus(status: RunReport["status"]): boolean {
+  return status === "passed" || status === "failed" || status === "cancelled";
+}
+
+/**
+ * Issue #236: reduce a run to the sanitized subset safe for streaming.
+ * Only status and step evidence are exposed — generated keys and raw
+ * upstream responses are stripped.
+ */
+function sanitizeRunForStream(run: RunReport) {
+  const steps = Array.isArray(run.steps)
+    ? run.steps.map((step) => ({
+        name: step.name,
+        status: step.status,
+        ...(step.evidence !== undefined ? { evidence: step.evidence } : {}),
+      }))
+    : [];
+  return {
+    runId: run.id,
+    status: run.status,
+    updatedAt: run.completedAt ?? run.createdAt,
+    steps,
+  };
+}
+
+/**
+ * Issue #237: deterministic ETag for a sanitized run report. The hash covers
+ * the canonical JSON of the report with any secret-bearing fields removed so
+ * equivalent content always yields the same tag and any change yields a new
+ * one. Responses containing secrets are never cached.
+ */
+function runReportETag(report: RunReport): string {
+  const sanitized = sanitizeReportForCache(report);
+  const digest = createHash("sha256").update(canonicalJson(sanitized)).digest("hex");
+  return `"${digest}"`;
+}
+
+function sanitizeReportForCache(report: RunReport): unknown {
+  const clone: Record<string, unknown> = { ...(report as unknown as Record<string, unknown>) };
+  for (const key of ["secret", "secretKey", "seed", "generatedKeys", "rawResponse", "rawUpstreamResponse"]) {
+    delete clone[key];
+  }
+  return clone;
+}
+
 function sendConditionalRunReport(
   request: FastifyRequest,
   reply: FastifyReply,
   report: RunReport,
 ) {
   const body = JSON.stringify(report);
-  const etag = `"${createHash("sha256").update(body).digest("hex")}"`;
+  const etag = runReportETag(report);
   reply.header("ETag", etag);
   reply.header("Cache-Control", "no-cache");
 
@@ -792,37 +944,6 @@ function withRetentionMetadata<T extends RunReport>(run: T, retentionMs: number)
   if ((run.status !== "passed" && run.status !== "failed" && run.status !== "cancelled") || !run.completedAt) return run;
   const expiresAt = new Date(Date.parse(run.completedAt) + retentionMs).toISOString();
   return { ...run, expiresAt };
-}
-
-async function* jsonRunExport(rows: AsyncIterable<RunExportRow>): AsyncGenerator<string> {
-  yield "[";
-  let first = true;
-  for await (const row of rows) {
-    if (!first) yield ",";
-    yield JSON.stringify(row.report);
-    first = false;
-  }
-  yield "]";
-}
-
-async function* csvRunExport(rows: AsyncIterable<RunExportRow>): AsyncGenerator<string> {
-  yield "runId,scenarioId,status,createdAt,completedAt,durationMs\r\n";
-  for await (const row of rows) {
-    const values = [
-      row.runId,
-      row.scenarioId,
-      row.status,
-      row.createdAt,
-      row.completedAt ?? "",
-      String(row.durationMs),
-    ];
-    yield `${values.map(csvField).join(",")}\r\n`;
-  }
-}
-
-function csvField(value: string): string {
-  if (!/[",\r\n]/.test(value)) return value;
-  return `"${value.replace(/"/g, '""')}"`;
 }
 
 // ── Issue #77: unsupported content type ────────────────────────────────────

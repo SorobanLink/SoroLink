@@ -159,6 +159,94 @@ describe("OpenAPI Contract Validation", () => {
       expect(data).toHaveProperty("assertions");
       expect(Array.isArray(data.assertions)).toBe(true);
     });
+
+    it("should document ETag and 304 responses for conditional GET", () => {
+      const reportPath = spec.paths?.["/api/v1/runs/{runId}/report"];
+      expect(reportPath).toBeTruthy();
+      const getOp = reportPath?.get;
+      expect(getOp).toBeTruthy();
+
+      const responseHeaders = getOp?.responses?.["200"]?.headers || {};
+      expect(responseHeaders).toHaveProperty("ETag");
+
+      expect(getOp?.responses).toHaveProperty("304");
+    });
+
+    it("should return 304 with empty body when If-None-Match matches ETag", async () => {
+      const createResult = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        payload: { scenarioId: "xlm-payment", inputs: {} },
+      });
+
+      const runId = JSON.parse(createResult.body).id;
+
+      const first = await app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${runId}/report`,
+      });
+
+      const etag = first.headers["etag"];
+      expect(typeof etag).toBe("string");
+      expect(etag).toBeTruthy();
+
+      const second = await app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${runId}/report`,
+        headers: { "if-none-match": etag as string },
+      });
+
+      expect(second.statusCode).toBe(304);
+      expect(second.body).toBe("");
+    });
+  });
+
+  describe("GET /api/v1/runs/:runId/events", () => {
+    it("should document SSE endpoint with event names and payloads", () => {
+      const eventsPath = spec.paths?.["/api/v1/runs/{runId}/events"];
+      expect(eventsPath).toBeTruthy();
+      const getOp = eventsPath?.get;
+      expect(getOp).toBeTruthy();
+
+      const response = getOp?.responses?.["200"];
+      expect(response).toBeTruthy();
+      expect(response?.content).toHaveProperty("text/event-stream");
+
+      const schema = response?.content?.["text/event-stream"]?.schema;
+      expect(schema).toBeTruthy();
+      expect(schema?.type).toBe("string");
+
+      const description = `${getOp?.description || ""} ${response?.description || ""}`;
+      expect(description).toContain("run.status");
+      expect(description).toContain("run.step");
+      expect(description).toContain("run.completed");
+    });
+
+    it("should stream sanitized status events and close on terminal status", async () => {
+      const createResult = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        payload: { scenarioId: "xlm-payment", inputs: {} },
+      });
+
+      const runId = JSON.parse(createResult.body).id;
+
+      const result = await app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${runId}/events`,
+      });
+
+      expect(result.statusCode).toBe(200);
+      expect(result.headers["content-type"]).toContain("text/event-stream");
+
+      const body = result.body;
+      expect(body).toContain("event: run.status");
+      expect(body).toContain("event: run.completed");
+
+      // Payloads must be sanitized: no generated keys or raw upstream responses
+      expect(body).not.toMatch(/secretKey|generatedKey|privateKey/i);
+      expect(body).not.toMatch(/rawResponse|upstreamResponse/i);
+    });
   });
 
   describe("Error Responses", () => {

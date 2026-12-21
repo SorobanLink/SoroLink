@@ -55,7 +55,7 @@ export const scenarioSchemaV1 = {
       type: "array", minItems: 0, maxItems: SCENARIO_LIMITS.steps,
       items: { oneOf: [
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "asset"], properties: { id, type: { const: "changeTrust" }, account: id, asset: id, limit: nonNegativeAmount } },
-        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "asset", "amount"], properties: { id, type: { const: "payment" }, from: id, to: id, asset: id, amount: positiveAmount, memo } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "asset", "amount"], properties: { id, type: { const: "payment" }, from: id, to: id, asset: id, amount: positiveAmount, memo, timeBoundOffsetSeconds: { type: "integer", minimum: -300, maximum: 300 } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "amount", "price"], properties: { id, type: { const: "manageSellOffer" }, account: id, sellingAsset: id, buyingAsset: id, amount: positiveAmount, price: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
@@ -102,6 +102,15 @@ export function validateScenarioDefinition(value: unknown): ScenarioDefinition {
     if (assertion.type === "transactionMemoEquals" && !isTextMemo(assertion.memo)) memoIssues.push("assertion transactionMemoEquals memo must be valid Unicode, contain no control characters, and be at most 28 UTF-8 bytes");
   }
   if (memoIssues.length) throw new ScenarioValidationError(memoIssues);
+  const timeBoundIssues: string[] = [];
+  for (const step of value.steps) {
+    if (step.type !== "payment" || step.timeBoundOffsetSeconds === undefined) continue;
+    const offset = step.timeBoundOffsetSeconds;
+    if (!Number.isInteger(offset) || offset < -300 || offset > 300) {
+      timeBoundIssues.push(`step ${step.id} timeBoundOffsetSeconds must be an integer between -300 and 300`);
+    }
+  }
+  if (timeBoundIssues.length) throw new ScenarioValidationError(timeBoundIssues);
   return structuredClone(value);
 }
 

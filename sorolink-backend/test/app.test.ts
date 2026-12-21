@@ -10,6 +10,7 @@ import { InMemoryRunStore } from "../src/run-store.js";
 import { createScenarioRegistry } from "../src/scenarios.js";
 import { completeScenario } from "./fixtures.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
+import { GatewayMetrics } from "../src/gateway-metrics.js";
 import type { ReadinessCheck } from "../src/app.js";
 
 const config: AppConfig = {
@@ -53,6 +54,7 @@ function createApp(options: {
   runLogger?: { info(fields: RunLifecycleLog): void };
   readinessChecks?: { horizon?: ReadinessCheck; database?: ReadinessCheck };
   horizonCircuit?: CircuitBreaker;
+  gatewayMetrics?: GatewayMetrics;
 } = {}) {
   const app = buildApp({
     config: options.config ?? config,
@@ -60,6 +62,7 @@ function createApp(options: {
     // Never hit the real Horizon from unit tests.
     readinessChecks: { horizon: async () => {}, ...options.readinessChecks },
     ...(options.horizonCircuit ? { horizonCircuit: options.horizonCircuit } : {}),
+    ...(options.gatewayMetrics ? { gatewayMetrics: options.gatewayMetrics } : {}),
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.runLogger ? { runLogger: options.runLogger } : {}),
   });
@@ -101,6 +104,12 @@ describe("SoroLink API", () => {
       'state="closed"',
       'state="open"',
       'state="half_open"',
+      'operation="friendbot_funding"',
+      'operation="friendbot_funding"',
+      'operation="horizon_read"',
+      'operation="horizon_read"',
+      'operation="transaction_submission"',
+      'operation="transaction_submission"',
     ]);
     expect(response.body).not.toContain("test-scenario");
     expect(response.body).not.toContain("account");
@@ -255,6 +264,20 @@ describe("SoroLink API", () => {
     now += 30_000;
     body = (await app.inject({ method: "GET", url: "/metrics" })).body;
     expect(body).toContain('sorolink_horizon_circuit_state{state="half_open"} 1');
+  });
+
+  it("exposes aggregate gateway timings in /metrics", async () => {
+    let now = 0;
+    const gatewayMetrics = new GatewayMetrics(() => now);
+    const app = createApp({ config: { ...config, metricsEnabled: true }, gatewayMetrics });
+    await gatewayMetrics.measure("horizon_read", async () => { now += 250; });
+    await gatewayMetrics.measure("horizon_read", async () => { now += 500; throw new Error("down"); }).catch(() => {});
+
+    const { body } = await app.inject({ method: "GET", url: "/metrics" });
+
+    expect(body).toContain('sorolink_gateway_operation_duration_seconds_sum{operation="horizon_read"} 0.75');
+    expect(body).toContain('sorolink_gateway_operation_duration_seconds_count{operation="horizon_read"} 2');
+    expect(body).toContain('sorolink_gateway_operation_duration_seconds_count{operation="transaction_submission"} 0');
   });
 
   it("fails closed for version history when published persistence is disabled", async () => {
@@ -585,6 +608,42 @@ describe("SoroLink API", () => {
     expect(limited.json().error.code).toBe("RATE_LIMITED");
     expect(limited.headers["x-ratelimit-limit"]).toBe("1");
     expect(limited.headers["retry-after"]).toBeTruthy();
+  });
+
+  describe("trusted proxy handling", () => {
+    const limitedConfig: AppConfig = { ...config, rateLimitMax: 1 };
+    const request = (app: AppInstance, remoteAddress: string, forwardedFor: string) => app.inject({
+      method: "GET", url: "/openapi.json", remoteAddress, headers: { "x-forwarded-for": forwardedFor },
+    });
+
+    it("ignores forwarding headers by default", async () => {
+      const app = createApp({ config: limitedConfig });
+      expect((await request(app, "10.0.0.1", "198.51.100.1")).statusCode).toBe(200);
+      // A new spoofed address must not yield a fresh quota.
+      expect((await request(app, "10.0.0.1", "198.51.100.2")).statusCode).toBe(429);
+      // A different peer keeps its own quota whatever it claims.
+      expect((await request(app, "10.0.0.2", "198.51.100.1")).statusCode).toBe(200);
+    });
+
+    it("limits by forwarded client address behind a trusted proxy", async () => {
+      const app = createApp({ config: { ...limitedConfig, trustedProxies: ["10.0.0.0/8"] } });
+      expect((await request(app, "10.0.0.1", "198.51.100.1")).statusCode).toBe(200);
+      expect((await request(app, "10.0.0.1", "198.51.100.2")).statusCode).toBe(200);
+      // The same client through another trusted proxy shares one quota.
+      expect((await request(app, "10.0.0.2", "198.51.100.1")).statusCode).toBe(429);
+    });
+
+    it("ignores forwarding headers from peers that are not trusted proxies", async () => {
+      const app = createApp({ config: { ...limitedConfig, trustedProxies: ["10.0.0.0/8"] } });
+      expect((await request(app, "203.0.113.9", "198.51.100.1")).statusCode).toBe(200);
+      expect((await request(app, "203.0.113.9", "198.51.100.2")).statusCode).toBe(429);
+    });
+
+    it("ignores addresses a client prepends before the trusted proxy's entry", async () => {
+      const app = createApp({ config: { ...limitedConfig, trustedProxies: ["10.0.0.0/8"] } });
+      expect((await request(app, "10.0.0.1", "192.0.2.1, 198.51.100.1")).statusCode).toBe(200);
+      expect((await request(app, "10.0.0.1", "192.0.2.2, 198.51.100.1")).statusCode).toBe(429);
+    });
   });
 
   // ── Issue #76: run retention metadata ────────────────────────────────────
@@ -1140,6 +1199,134 @@ describe("SoroLink API", () => {
       const page = (await app.inject({ method: "GET", url: "/api/v1/runs?limit=2&offset=1" })).json();
       expect(page.items.map((run: { id: string }) => run.id)).toEqual([ids[1], ids[0]]);
       expect(page.offset).toBe(1);
+    });
+  });
+
+  // ── Issue #236: SSE run status stream ────────────────────────────────────
+  describe("run status event stream", () => {
+    function parseSse(body: string): Array<{ event: string; data: any }> {
+      return body
+        .split("\n\n")
+        .filter((chunk) => chunk.trim().length > 0)
+        .map((chunk) => {
+          const event = /^event: (.+)$/m.exec(chunk)?.[1] ?? "message";
+          const data = /^data: (.+)$/m.exec(chunk)?.[1] ?? "{}";
+          return { event, data: JSON.parse(data) };
+        });
+    }
+
+    it("streams sanitized status and step evidence and closes on terminal status", async () => {
+      let resolveExecution!: (execution: LedgerExecution) => void;
+      let executionOptions: LedgerExecutionOptions | undefined;
+      const activeLedger: LedgerGateway = {
+        execute: vi.fn((_scenario, options) => {
+          executionOptions = options;
+          return new Promise<LedgerExecution>((resolve) => { resolveExecution = resolve; });
+        }),
+      };
+      const app = createApp({ ledger: activeLedger });
+      const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      const id = started.json().id as string;
+      await vi.waitFor(() => expect(activeLedger.execute).toHaveBeenCalled());
+
+      const streamPromise = app.inject({ method: "GET", url: `/api/v1/runs/${id}/events` });
+      await vi.waitFor(() => expect(executionOptions).toBeDefined());
+      executionOptions?.onStep?.({ id: "send-xlm", type: "payment", status: "passed", message: "Confirmed." });
+      resolveExecution({
+        steps: [{ id: "send-xlm", type: "payment", status: "passed", message: "Confirmed." }],
+        assertions: [],
+      });
+
+      const response = await streamPromise;
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["content-type"]).toContain("text/event-stream");
+      const events = parseSse(response.body);
+      expect(events.length).toBeGreaterThanOrEqual(2);
+      expect(events[events.length - 1]!.event).toBe("run.completed");
+      expect(events[events.length - 1]!.data).toMatchObject({ id, status: "passed" });
+      expect(events.some((entry) => entry.event === "run.step")).toBe(true);
+      expect(response.body).not.toMatch(/S[A-Z2-7]{55}/);
+      expect(response.body).not.toContain("rawUpstream");
+    });
+
+    it("closes the stream when the configured timeout elapses", async () => {
+      vi.useFakeTimers();
+      try {
+        const stalledLedger: LedgerGateway = { execute: vi.fn(() => new Promise<LedgerExecution>(() => undefined)) };
+        const app = createApp({
+          config: { ...config, runTimeoutMs: 60_000, sseTimeoutMs: 50 },
+          ledger: stalledLedger,
+        });
+        const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+        const id = started.json().id as string;
+        await vi.waitFor(() => expect(stalledLedger.execute).toHaveBeenCalled());
+
+        const streamPromise = app.inject({ method: "GET", url: `/api/v1/runs/${id}/events` });
+        await vi.advanceTimersByTimeAsync(60);
+        const response = await streamPromise;
+        expect(response.statusCode).toBe(200);
+        expect(response.body).toContain("event: stream.timeout");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("closes the stream when the client disconnects", async () => {
+      const stalledLedger: LedgerGateway = { execute: vi.fn(() => new Promise<LedgerExecution>(() => undefined)) };
+      const app = createApp({ config: { ...config, runTimeoutMs: 60_000 }, ledger: stalledLedger });
+      const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      const id = started.json().id as string;
+      await vi.waitFor(() => expect(stalledLedger.execute).toHaveBeenCalled());
+
+      const controller = new AbortController();
+      const streamPromise = app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${id}/events`,
+        signal: controller.signal,
+      });
+      controller.abort();
+      await expect(streamPromise).rejects.toThrow();
+    });
+
+    it("documents the event stream in the OpenAPI document", async () => {
+      const response = await createApp().inject({ method: "GET", url: "/openapi.json" });
+      expect(response.statusCode).toBe(200);
+      const doc = response.json();
+      expect(doc.paths["/api/v1/runs/{runId}/events"]?.get).toBeDefined();
+    });
+  });
+
+  // ── Issue #234: persistent idempotency records ───────────────────────────
+  describe("idempotency with persistence", () => {
+    it("deduplicates retries in memory when persistence is disabled", async () => {
+      const app = createApp();
+      const payload = { scenarioId: "xlm-payment", inputs: {} };
+      const headers = { "idempotency-key": "idem-disabled-1" };
+      const first = await app.inject({ method: "POST", url: "/api/v1/runs", headers, payload });
+      expect(first.statusCode).toBe(202);
+      const second = await app.inject({ method: "POST", url: "/api/v1/runs", headers, payload });
+      expect(second.statusCode).toBe(202);
+      expect(second.json().id).toBe(first.json().id);
+    });
+
+    it("rejects a conflicting request fingerprint with the existing conflict contract", async () => {
+      const app = createApp();
+      const headers = { "idempotency-key": "idem-conflict-1" };
+      const first = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        headers,
+        payload: { scenarioId: "xlm-payment", inputs: {} },
+      });
+      expect(first.statusCode).toBe(202);
+      const conflict = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        headers,
+        payload: { scenarioId: "xlm-payment", inputs: { amount: "999" } },
+      });
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json().error.code).toBe("IDEMPOTENCY_CONFLICT");
     });
   });
 

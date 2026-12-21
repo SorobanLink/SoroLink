@@ -3,6 +3,7 @@ import { assertMigrationsCurrent, Database } from "./database.js";
 import type { ScenarioRegistry } from "./scenario-loader.js";
 import { PublishedScenarioRepository } from "./published-scenarios.js";
 import { PostgresRunStore } from "./run-store.js";
+import { PostgresIdempotencyStore } from "./idempotency-store.js";
 
 export type PersistenceState = "disabled" | "initializing" | "ready" | "unavailable";
 
@@ -10,6 +11,7 @@ export class PersistenceCoordinator {
   readonly database?: Database;
   readonly repository?: PublishedScenarioRepository;
   readonly runStore?: PostgresRunStore;
+  readonly idempotencyStore?: PostgresIdempotencyStore;
   state: PersistenceState;
 
   constructor(private readonly config: AppConfig, private readonly registry: ScenarioRegistry) {
@@ -19,6 +21,7 @@ export class PersistenceCoordinator {
       this.repository = new PublishedScenarioRepository(this.database);
       if (config.runPersistenceEnabled) {
         this.runStore = new PostgresRunStore(this.database, config.runRetentionMs);
+        this.idempotencyStore = new PostgresIdempotencyStore(this.database);
       }
     }
   }

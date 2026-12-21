@@ -72,6 +72,25 @@ Requested -> Validating -> Running -> Passed
 - **Assertion:** a deterministic check evaluated after execution.
 - **Report:** the complete public result of a run.
 
+## Operational endpoints
+
+The backend exposes three operational endpoints with distinct trust levels:
+
+| Endpoint | Purpose | Dependencies probed | Exposure |
+| --- | --- | --- | --- |
+| `GET /health` | Liveness | None | Public / load balancer |
+| `GET /ready` | Readiness | Horizon `/fee_stats`, PostgreSQL `SELECT 1` (persistence mode) | Orchestrator or proxy only |
+| `GET /metrics` | Opt-in Prometheus metrics (`METRICS_ENABLED=true`) | None | Private network or proxy allowlist |
+
+`/health` is exempt from rate limiting and from the graceful-shutdown gate, so
+it answers `200` while the process drains. `/ready` returns `503` when a
+dependency probe fails or times out (`READINESS_TIMEOUT_MS`, 3 s default) and
+while draining, which removes the instance from rotation. `/metrics` is
+unauthenticated and process-local: it is not registered unless explicitly
+enabled, and its values reset on restart and are not shared between replicas.
+See the [backend README](../sorolink-backend/README.md) for reverse-proxy
+examples and the [troubleshooting guide](TROUBLESHOOTING.md) for failure modes.
+
 ## Security boundaries
 
 - Scenario input is untrusted and must pass strict schema validation.

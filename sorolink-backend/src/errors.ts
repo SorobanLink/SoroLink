@@ -1,4 +1,5 @@
 import type { RunError } from "./domain.js";
+import { HORIZON_THROTTLED_STATUS } from "./stellar-error-interpreter.js";
 
 export class SafeRunError extends Error {
   constructor(readonly report: RunError) {
@@ -35,6 +36,21 @@ export function horizonTimeoutError(
     message: `${service} ${outcome}.`,
     category: "network",
     retryable: true,
+  });
+}
+
+/** Horizon throttled the request; the raw status is reported only in `horizonStatus`. */
+export function horizonRateLimitedError(
+  request: "transaction submission" | "account loading" | "transaction lookup" | "request",
+  retries = 0,
+): SafeRunError {
+  const outcome = retries > 0 ? ` and failed after ${retries} retries` : "";
+  return new SafeRunError({
+    code: "HORIZON_RATE_LIMITED",
+    message: `Horizon ${request} was rate limited${outcome}. Wait before running the scenario again.`,
+    category: "network",
+    retryable: true,
+    horizonStatus: HORIZON_THROTTLED_STATUS,
   });
 }
 

@@ -1,0 +1,22 @@
+name: License check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  licenses:
+    name: Dependency licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Check licenses of all npm packages
+        run: node .github/scripts/check-licenses.mjs sorolink-backend sorolink-frontend sorolink-cli
