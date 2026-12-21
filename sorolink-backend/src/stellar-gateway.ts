@@ -336,6 +336,18 @@ export class StellarTestnetGateway implements LedgerGateway {
         if (result === "found") return comparison(definition.type, true, false, `Account ${definition.account} exists on Testnet but was expected to be absent.`);
         throw result;
       }
+      case "offerExists":
+      case "offerMissing": {
+        const exists = await executeBounded(`assert-${definition.type}`, options, async () => this.offerExists(
+          required(accounts, definition.account).publicKey(),
+          required(assets, definition.sellingAsset),
+          required(assets, definition.buyingAsset),
+        ));
+        const expected = definition.type === "offerExists";
+        return comparison(definition.type, expected, exists, expected
+          ? `Offer for ${definition.account} selling ${definition.sellingAsset} for ${definition.buyingAsset} exists on Testnet.`
+          : `Offer for ${definition.account} selling ${definition.sellingAsset} for ${definition.buyingAsset} is absent on Testnet as expected.`);
+      }
       case "trustlineExists":
       case "trustlineMissing": {
         const exists = await executeBounded(`assert-${definition.type}`, options, async () => this.trustlineExists(required(accounts, definition.account).publicKey(), required(assets, definition.asset)));
