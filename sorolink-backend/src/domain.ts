@@ -22,14 +22,19 @@ export type ScenarioAsset =
 
 export type ScenarioStep =
   | { id: string; type: "changeTrust"; account: string; asset: string; limit?: string }
+  | { id: string; type: "createAccount"; from: string; to: string; startingBalance: string }
   | { id: string; type: "payment"; from: string; to: string; asset: string; amount: string; memo?: string; timeBoundOffsetSeconds?: number }
   | { id: string; type: "manageSellOffer"; account: string; sellingAsset: string; buyingAsset: string; amount: string; price: string }
   | { id: string; type: "pathPaymentStrictReceive"; from: string; to: string; sendAsset: string; sendMax: string; destAsset: string; destAmount: string; path: string[] }
-  | { id: string; type: "pathPaymentStrictSend"; from: string; to: string; sendAsset: string; sendAmount: string; destAsset: string; destMin: string; path: string[] };
+  | { id: string; type: "pathPaymentStrictSend"; from: string; to: string; sendAsset: string; sendAmount: string; destAsset: string; destMin: string; path: string[] }
+  | { id: string; type: "beginSponsoringFutureReserves"; sponsor: string; sponsored: string }
+  | { id: string; type: "endSponsoringFutureReserves"; sponsored: string }
+  | { id: string; type: "revokeSponsorship"; sponsor: string; sponsored: string };
 
 export type ScenarioAssertion =
   | { type: "transactionMemoEquals"; step: string; memo: string }
   | { type: "balanceEquals" | "balanceChangedBy"; account: string; asset: string; amount: string }
+  | { type: "balanceChangedWithin"; account: string; asset: string; min: string; max: string }
   | { type: "stepSucceeded" | "transactionConfirmed"; step: string }
   | { type: "stepFailedWith"; step: string; transactionCode: string; operationCodes: string[] }
   | { type: "trustlineExists" | "trustlineMissing"; account: string; asset: string }
@@ -37,7 +42,8 @@ export type ScenarioAssertion =
   | { type: "accountExists" | "accountMissing"; account: string }
   | { type: "feeAwareNativeBalanceDelta"; account: string; asset: string; amount: string; step: string }
   | { type: "signerWeightEquals"; account: string; signer: string; weight: number }
-  | { type: "thresholdsEqual"; account: string; low: number; medium: number; high: number };
+  | { type: "thresholdsEqual"; account: string; low: number; medium: number; high: number }
+  | { type: "sponsoredEntryExists" | "sponsoredEntryReleased"; account: string };
 
 export interface ScenarioDefinition {
   schemaVersion: 1;

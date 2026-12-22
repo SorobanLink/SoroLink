@@ -191,7 +191,7 @@ export class StellarTestnetGateway implements LedgerGateway {
 
     const initialBalances = new Map<string, string>();
     for (const assertion of scenario.assertions) {
-      if (assertion.type !== "balanceChangedBy" && assertion.type !== "feeAwareNativeBalanceDelta") continue;
+      if (assertion.type !== "balanceChangedBy" && assertion.type !== "balanceChangedWithin" && assertion.type !== "feeAwareNativeBalanceDelta") continue;
       const key = balanceKey(assertion.account, assertion.asset);
       if (!initialBalances.has(key)) {
         initialBalances.set(key, await this.readBalanceOrZero(required(accounts, assertion.account).publicKey(), required(assets, assertion.asset), options, `initial-${assertion.account}-${assertion.asset}`));
@@ -316,6 +316,11 @@ export class StellarTestnetGateway implements LedgerGateway {
         const before = required(initialBalances, balanceKey(definition.account, definition.asset));
         const after = await this.readBalanceOrZero(required(accounts, definition.account).publicKey(), required(assets, definition.asset), options, `assert-${definition.type}`);
         return balanceDeltaAssertion(before, after, definition.amount, `Balance for ${definition.account}/${definition.asset} changed by ${canonicalDecimal(definition.amount)}.`);
+      }
+      case "balanceChangedWithin": {
+        const before = required(initialBalances, balanceKey(definition.account, definition.asset));
+        const after = await this.readBalanceOrZero(required(accounts, definition.account).publicKey(), required(assets, definition.asset), options, `assert-${definition.type}`);
+        return balanceDeltaRangeAssertion(before, after, definition.min, definition.max, `Balance for ${definition.account}/${definition.asset} changed within [${canonicalDecimal(definition.min)}, ${canonicalDecimal(definition.max)}].`);
       }
       case "stepSucceeded": {
         const actual = required(outcomes, definition.step).succeeded;
@@ -519,17 +524,20 @@ export class StellarTestnetGateway implements LedgerGateway {
       transaction.sign(source);
       return transaction;
     };
-    const transaction = await buildAndSign();
-    try {
-      return await this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
-    } catch (error) {
-      // tx_bad_seq: sequence number conflict under concurrent runs; refresh and retry once
-      const codes = extractStellarResultCodes(error);
-      if (codes?.transactionCode === "tx_bad_seq") {
-        const retryTx = await buildAndSign();
-        return this.withHorizonRetry(() => this.#server.submitTransaction(retryTx), "transaction submission");
+    // Issue #317: tx_bad_seq means the sequence number was consumed by a
+    // concurrent transaction. Rebuild with a fresh sequence and retry, but
+    // bound the number of rebuilds so a persistent conflict cannot loop.
+    const maxSequenceRetries = Math.max(0, this.#options.sequenceConflictRetry?.maxRetries ?? DEFAULT_SEQUENCE_CONFLICT_RETRY_CONFIG.maxRetries);
+    let sequenceRetries = 0;
+    while (true) {
+      const transaction = await buildAndSign();
+      try {
+        return await this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
+      } catch (error) {
+        const codes = extractStellarResultCodes(error);
+        if (codes?.transactionCode !== "tx_bad_seq" || sequenceRetries >= maxSequenceRetries) throw error;
+        sequenceRetries += 1;
       }
-      throw error;
     }
   }
 
@@ -682,6 +690,20 @@ function withSubjectRefs(result: AssertionResult, definition: ScenarioAssertion)
 export function balanceDeltaAssertion(before: string, after: string, expectedDelta: string, success: string): AssertionResult {
   const actual = stroopsToDecimal(decimalToStroops(after) - decimalToStroops(before));
   return comparison("balanceChangedBy", canonicalDecimal(expectedDelta), actual, success);
+}
+
+export function balanceDeltaRangeAssertion(before: string, after: string, min: string, max: string, success: string): AssertionResult {
+  const actual = stroopsToDecimal(decimalToStroops(after) - decimalToStroops(before));
+  const low = canonicalDecimal(min);
+  const high = canonicalDecimal(max);
+  const passed = decimalToStroops(actual) >= decimalToStroops(low) && decimalToStroops(actual) <= decimalToStroops(high);
+  return {
+    type: "balanceChangedWithin",
+    status: passed ? "passed" : "failed",
+    expected: { min: low, max: high },
+    actual,
+    message: passed ? success : `Expected a delta within [${low}, ${high}], received ${actual}.`,
+  };
 }
 
 export function matchesFailure(error: unknown, transactionCode: string, operationCodes: string[]): boolean {
