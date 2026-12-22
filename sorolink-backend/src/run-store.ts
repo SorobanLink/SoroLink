@@ -12,7 +12,7 @@ export interface RunPage {
   nextCursor?: string;
 }
 
-/** Issues #230-#232: optional filters applied before pagination. */
+/** Issues #145, #230-#232: optional filters applied before pagination. */
 export interface RunListFilter {
   status?: RunReport["status"];
   scenarioId?: string;
@@ -20,6 +20,8 @@ export interface RunListFilter {
   createdFrom?: string;
   /** Exclusive upper bound on `createdAt` (ISO-8601 UTC). */
   createdTo?: string;
+  /** Issue #145: only runs tagged with this exact tag. */
+  tag?: string;
 }
 
 export interface RunListOptions {
@@ -61,6 +63,7 @@ function matchesFilter(run: RunReport, filter: RunListFilter | undefined): boole
   if (!filter) return true;
   if (filter.status && run.status !== filter.status) return false;
   if (filter.scenarioId && run.scenarioId !== filter.scenarioId) return false;
+  if (filter.tag && !(run.tags ?? []).includes(filter.tag)) return false;
   const created = Date.parse(run.createdAt);
   if (filter.createdFrom && !(created >= Date.parse(filter.createdFrom))) return false;
   if (filter.createdTo && !(created < Date.parse(filter.createdTo))) return false;
@@ -207,6 +210,7 @@ interface PersistedRunRow extends QueryResultRow {
   summary: RunReport["summary"];
   error: RunReport["error"] | null;
   duration_ms: number | string | null;
+  tags: string[] | null;
   created_at_cursor: string;
 }
 
@@ -224,8 +228,8 @@ export class PostgresRunStore implements RunStore {
       `INSERT INTO runs (
         id, run_id, scenario_id, scenario_version, scenario_schema_version,
         scenario_content_hash, scenario_version_id, network, status, created_at,
-        completed_at, duration_ms, steps, assertions, summary, error
-      ) VALUES ($1, $1, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb)`,
+        completed_at, duration_ms, steps, assertions, summary, error, tags
+      ) VALUES ($1, $1, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb)`,
       runValues(safeRun),
     );
   }
@@ -264,7 +268,7 @@ export class PostgresRunStore implements RunStore {
     const result = await this.database.query<PersistedRunRow>(
       `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
         scenario_content_hash, network, status, version, created_at, completed_at,
-        steps, assertions, summary, error
+        steps, assertions, summary, error, tags
       FROM runs
       WHERE run_id = $1
         AND scenario_id IS NOT NULL
@@ -303,6 +307,11 @@ export class PostgresRunStore implements RunStore {
       params.push(filter.createdTo);
       conditions.push(`created_at < $${params.length}::timestamptz`);
     }
+    // Issue #145: tag filter (runs tagged with this exact tag).
+    if (filter?.tag) {
+      params.push(filter.tag);
+      conditions.push(`COALESCE(tags, '[]'::jsonb) @> jsonb_build_array($${params.length}::text)`);
+    }
     if (cursor) {
       params.push(cursor.createdAt);
       const createdParam = params.length;
@@ -313,7 +322,7 @@ export class PostgresRunStore implements RunStore {
     const result = await this.database.query<PersistedRunRow>(
       `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
         scenario_content_hash, network, status, version, created_at, completed_at,
-        steps, assertions, summary, error
+        steps, assertions, summary, error, tags
       FROM runs
       WHERE ${conditions.join("\n        AND ")}
       ORDER BY created_at DESC, run_id DESC
@@ -353,10 +362,11 @@ export class PostgresRunStore implements RunStore {
         assertions = $13::jsonb,
         summary = $14::jsonb,
         error = $15::jsonb,
+        tags = $16::jsonb,
         version = version + 1
       WHERE run_id = $1
         AND version = $2
-        AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($16 * interval '1 millisecond'))`,
+        AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($17 * interval '1 millisecond'))`,
       [id, expectedVersion, ...runValues(updated).slice(1), this.retentionMs],
     );
     if (result.rowCount !== 1) {
@@ -390,7 +400,7 @@ export class PostgresRunStore implements RunStore {
       const result = await this.database.query<PersistedRunRow>(
         `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
           scenario_content_hash, network, status, version, created_at, completed_at,
-          duration_ms, steps, assertions, summary, error,
+          duration_ms, steps, assertions, summary, error, tags,
           created_at::text AS created_at_cursor
         FROM runs
         WHERE scenario_id IS NOT NULL
@@ -512,6 +522,7 @@ function runValues(run: RunReport): unknown[] {
     JSON.stringify(run.assertions),
     JSON.stringify(run.summary),
     JSON.stringify(run.error ?? null),
+    JSON.stringify(run.tags ?? []),
   ];
 }
 
@@ -539,6 +550,7 @@ function reportFromRow(row: PersistedRunRow): RunReport {
     assertions,
     summary,
     ...(error && { error }),
+    ...(row.tags && row.tags.length > 0 && { tags: row.tags }),
   });
 }
 
@@ -567,6 +579,7 @@ function sanitizeRunReport(run: RunReport): RunReport {
     id: redactAccountMaterial(run.id),
     scenarioId: redactAccountMaterial(run.scenarioId),
     scenarioContentHash: redactAccountMaterial(run.scenarioContentHash),
+    ...(run.tags && run.tags.length > 0 && { tags: run.tags.map(redactAccountMaterial) }),
     steps: run.steps.map((step) => ({
       id: redactAccountMaterial(step.id),
       type: redactAccountMaterial(step.type),

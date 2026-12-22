@@ -25,6 +25,8 @@ const runRequestSchema = {
      */
     scenarioVersion: semverVersion,
     inputs: { type: "object", additionalProperties: false },
+    /** Issue #145: optional tags for grouping related runs (max 10, 32 chars each). */
+    tags: { type: "array", maxItems: 10, items: { type: "string", minLength: 1, maxLength: 32, pattern: "^[a-z0-9][a-z0-9._-]*$" } },
   },
 } as const;
 
@@ -299,7 +301,7 @@ export function openApiDocument() {
           description: [
             "Issue #41: list of retained runs, newest first, with deterministic ordering.",
             "Supports offset pagination (`offset`, `nextOffset`) and opaque cursor pagination (`cursor`, `nextCursor`); `nextOffset` and `nextCursor` are present only when more runs exist.",
-            "Optional filters are applied before pagination: `status` (terminal status), `scenarioId`, and inclusive/exclusive UTC creation-time bounds (`createdAfter`, `createdBefore`).",
+            "Optional filters are applied before pagination: `status` (terminal status), `scenarioId`, `tag`, and inclusive/exclusive UTC creation-time bounds (`createdAfter`, `createdBefore`).",
             "Out-of-range or non-integer `limit`/`offset` values, unsupported `status` values, malformed `scenarioId`, malformed or reversed time ranges, malformed cursors, and unknown query parameters return 400 INVALID_REQUEST.",
           ].join(" "),
           parameters: [
@@ -310,6 +312,7 @@ export function openApiDocument() {
             { name: "scenarioId", in: "query", required: false, schema: { type: "string", pattern: "^[a-z0-9-]+$" }, description: "Filter by scenario ID. Malformed values return 400 INVALID_REQUEST." },
             { name: "createdAfter", in: "query", required: false, schema: { type: "string", format: "date-time" }, description: "Exclusive lower bound on run creation time (UTC ISO-8601). Malformed values, or a range where the lower bound is not before the upper bound, return 400 INVALID_REQUEST." },
             { name: "createdBefore", in: "query", required: false, schema: { type: "string", format: "date-time" }, description: "Inclusive upper bound on run creation time (UTC ISO-8601). Malformed values, or a reversed range, return 400 INVALID_REQUEST." },
+            { name: "tag", in: "query", required: false, schema: { type: "string", minLength: 1, maxLength: 32, pattern: "^[a-z0-9][a-z0-9._-]*$" }, description: "Issue #145: filter by exact tag match." },
           ],
           responses: {
             "200": {

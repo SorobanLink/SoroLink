@@ -42,6 +42,139 @@ Testnet network resets are announced on the [Stellar Community Forum](https://st
 
 Do not hardcode reset schedules or monitor dates in your code. Always consult the official sources above.
 
+## Detecting that a reset has occurred
+
+A reset is confirmed when **all** of the following are true. Run these checks in order; stop as soon as one fails, because that points to a different failure type (see [Symptoms of different failure types](#symptoms-of-different-failure-types)).
+
+1. **Horizon is reachable but the ledger is new.** The Horizon health endpoint responds, yet the latest ledger sequence is far lower than the sequence you recorded during your last successful run:
+
+   ```bash
+   curl -s https://horizon-testnet.stellar.org/health
+   curl -s "https://horizon-testnet.stellar.org/ledgers?order=desc&limit=1" \
+     | grep -o '"sequence":[0-9]*'
+   ```
+
+   Compare the returned sequence with the `ledger` value stored in your last saved report. A large drop (or a ledger close time that is only minutes old) indicates a reset.
+
+2. **Previously funded accounts are gone.** Look up an account that was funded before the suspected reset:
+
+   ```bash
+   curl -s -o /dev/null -w "%{http_code}\n" \
+     https://horizon-testnet.stellar.org/accounts/<OLD_ACCOUNT_ID>
+   ```
+
+   A `404` for an account that previously had a balance confirms the ledger state was cleared.
+
+3. **Old transaction hashes no longer resolve.** A transaction hash from a saved report returns `404` on `/transactions/<HASH>` even though Horizon is healthy.
+
+4. **Friendbot funds a brand-new account.** Generate a fresh keypair and request funding; if that succeeds while old accounts are missing, the network is up and only the historical state was wiped.
+
+Record the new ledger sequence and the reset timestamp in your team notes so the next detection is a simple comparison.
+
+## Clearing stale run data
+
+After a reset, run records and reports created before the reset reference accounts and transactions that no longer exist. Clear them so the backend does not serve misleading data.
+
+### In-memory run store
+
+If the backend is running with the default in-memory store, restarting the process clears all run state:
+
+```bash
+# Stop the backend (Ctrl+C or your process manager), then start it again
+cd sorolink-backend
+npm run start
+```
+
+Restarting also resets the retention timer, so any runs still in memory are discarded immediately rather than waiting for `RUN_RETENTION_MS` to elapse.
+
+### PostgreSQL run store
+
+If the backend is configured with a PostgreSQL database, delete the stale rows instead of dropping the schema:
+
+```bash
+psql "$DATABASE_URL" -c "DELETE FROM runs;"
+```
+
+If your deployment stores reports in a separate table, clear it as well:
+
+```bash
+psql "$DATABASE_URL" -c "DELETE FROM reports;"
+```
+
+> **Warning:** These statements are destructive. Back up the database first (`pg_dump "$DATABASE_URL" > pre-reset-backup.sql`) if you need to keep pre-reset run history for auditing. Offline report JSON files you already downloaded are unaffected.
+
+If you prefer to keep history, add a `created_at` filter instead of deleting everything:
+
+```bash
+psql "$DATABASE_URL" -c \
+  "DELETE FROM runs WHERE created_at < '2024-01-01T00:00:00Z';"
+```
+
+Replace the timestamp with the reset time you recorded during detection.
+
+## Re-applying database fixtures
+
+If your environment relies on seed data (for example, demo scenarios, sample users, or reference accounts), re-apply the fixtures after clearing stale run data. Fixtures that reference pre-reset account IDs must be regenerated, since those accounts no longer exist on Testnet.
+
+1. **Check whether fixtures are configured.** Look for a fixtures or seed script in the backend, typically `sorolink-backend/db/seed.sql` or an npm script such as `npm run seed`.
+2. **Regenerate any hardcoded account IDs.** Replace pre-reset public keys in fixture files with freshly generated ones, or switch the fixture to use `generate: true` so accounts are created at run time.
+3. **Apply the fixtures:**
+
+   ```bash
+   cd sorolink-backend
+   npm run seed
+   ```
+
+   Or, if applying SQL directly:
+
+   ```bash
+   psql "$DATABASE_URL" -f db/seed.sql
+   ```
+
+4. **Verify the fixtures loaded.** Confirm the expected rows exist:
+
+   ```bash
+   psql "$DATABASE_URL" -c "SELECT count(*) FROM scenarios;"
+   ```
+
+If your deployment does not use fixtures, skip this section — SoroLink scenarios generate their own accounts on every run.
+
+## Verifying backend health after a reset
+
+Before resubmitting real scenarios, confirm the backend is healthy and connected to the reset network.
+
+1. **Liveness check** — the process is running:
+
+   ```bash
+   curl -s https://sorolink.onrender.com/health
+   ```
+
+   Expect a `200` response with a healthy status payload.
+
+2. **Readiness check** — the backend can reach its dependencies (Horizon, database if configured):
+
+   ```bash
+   curl -s https://sorolink.onrender.com/ready
+   ```
+
+   Expect a `200` response. A `503` means a dependency is unreachable; check the [Stellar Status page](https://stellar.status.io/) and your database connection string before continuing.
+
+3. **Confirm the backend sees the new ledger.** Create a trivial run and check that its transaction resolves on Horizon. If the backend caches ledger state, restart it once more after the reset is confirmed.
+
+## Quick-verify checklist
+
+Use this checklist after every reset recovery. All three items must pass before you consider the environment restored.
+
+- [ ] `GET /health` returns `200` — backend process is alive
+- [ ] `GET /ready` returns `200` — backend can reach Horizon (and PostgreSQL, if configured)
+- [ ] First run succeeds end to end — submit a simple bundled scenario (for example `xlm-payment`) and confirm:
+  - [ ] The run reaches `completed` status
+  - [ ] Fresh accounts were funded by Friendbot
+  - [ ] Transaction links resolve on Horizon
+  - [ ] The report downloads via `GET /api/v1/runs/{runId}/report`
+
+If any item fails, work through [Troubleshooting](#troubleshooting) before retrying larger scenarios.
+
 ## Rerunning scenarios with fresh accounts
 
 When you confirm a network reset has occurred, reruns are safe and expected:

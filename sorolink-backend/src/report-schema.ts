@@ -105,6 +105,8 @@ export const runReportSchemaV1 = {
         horizonStatus: { type: "integer", minimum: 100, maximum: 599, description: "Raw Horizon HTTP status. Present only when code is HORIZON_RATE_LIMITED." },
       },
     },
+    // Issue #145: user-supplied tags for grouping related runs.
+    tags: { type: "array", maxItems: 10, items: { type: "string", minLength: 1, maxLength: 32 } },
   },
   $defs: { jsonValue },
 } as const;

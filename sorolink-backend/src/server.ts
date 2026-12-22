@@ -2,6 +2,11 @@ import { buildApp, closeAfterDrain } from "./app.js";
 import { loadConfig } from "./config.js";
 
 const config = loadConfig();
+
+// Structured JSON logging is enabled so every log line carries the per-request
+// correlation ID (X-Request-ID).  buildApp wires the request-ID-aware logger
+// context into the Horizon gateway (outbound `X-Request-ID` header) and the
+// database pool query logging, so a single requestId traces the full lifecycle.
 const app = buildApp({ config, logger: true });
 
 try {

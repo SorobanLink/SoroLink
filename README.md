@@ -564,6 +564,8 @@ Active work is tracked in [GitHub Issues](https://github.com/SoroLinkorg/SoroLin
 
 For a comprehensive list of failure modes (rate limiting, sequence conflicts, Testnet resets, CORS errors, missing trustlines, Friendbot outages, database migrations, CLI exit codes, and more) see [sorolink-docs/TROUBLESHOOTING.md](sorolink-docs/TROUBLESHOOTING.md).
 
+If Stellar Testnet has been reset, follow the [Testnet reset recovery guide](sorolink-docs/TESTNET_RESET_RECOVERY.md) to detect the reset, clear stale run data, re-apply database fixtures, and verify the backend is healthy.
+
 ### The deployed dashboard takes a long time to load
 
 The free Render backend can sleep after inactivity. Wait for the first request

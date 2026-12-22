@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { LedgerGateway, RunError, RunReport, RunSummary, ValidatedScenario } from "./domain.js";
-import type { RunPage, RunStore } from "./run-store.js";
+import type { RunListOptions, RunPage, RunStore } from "./run-store.js";
 import { OptimisticConcurrencyError, RunAlreadyTerminalError, RunCapacityError, RunNotFoundError, RunTimeoutError, SafeRunError, ShutdownError, withTimeout } from "./errors.js";
 import { isStableStellarErrorCode } from "./stellar-error-interpreter.js";
 
@@ -215,7 +215,7 @@ export class RunService {
     return ids.length;
   }
 
-  async start(scenario: ValidatedScenario, requestId?: string): Promise<RunReport> {
+  async start(scenario: ValidatedScenario, requestId?: string, options?: { tags?: string[] }): Promise<RunReport> {
     if (this.#draining) {
       this.#drainingRejectedStarts += 1;
       throw new RunCapacityError("The server is shutting down. No new runs are accepted.");
@@ -243,6 +243,7 @@ export class RunService {
       steps: [],
       assertions: [],
       summary: emptySummary(),
+      ...(options?.tags !== undefined && { tags: options.tags }),
     };
     try {
       await this.store.create(run);
@@ -307,8 +308,8 @@ export class RunService {
   }
 
   /** Issue #41: one page of retained runs, newest first. */
-  list(limit: number, offset: number): Promise<RunPage> {
-    return Promise.resolve(this.store.list(limit, offset));
+  list(limit: number, offset: number, options?: RunListOptions): Promise<RunPage> {
+    return Promise.resolve(this.store.list(limit, offset, options));
   }
 
   /**
@@ -383,6 +384,7 @@ export class RunService {
       const execution = this.ledger.execute(scenario, {
         signal: controller.signal,
         stepTimeoutMs: this.options.stepTimeoutMs,
+        ...(requestId !== undefined && { requestId }),
         onStep: (step) => {
           progressUpdates = progressUpdates.then(async () => {
             const current = await this.store.get(id);

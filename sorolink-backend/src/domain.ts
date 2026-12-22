@@ -144,6 +144,8 @@ export interface RunReport {
   assertions: AssertionResult[];
   summary: RunSummary;
   error?: RunError;
+  /** Issue #145: user-supplied tags for grouping related runs. */
+  tags?: string[];
 }
 
 export interface LedgerExecution {
@@ -169,4 +171,6 @@ export interface LedgerExecutionOptions {
   onStep?: (step: StepResult) => void;
   onAssertion?: (assertion: AssertionResult) => void;
   friendbotRetry?: FriendbotRetryConfig;
+  /** Issue #147: the originating request's correlation ID, when known. */
+  requestId?: string;
 }

@@ -1417,6 +1417,79 @@ describe("SoroLink API", () => {
     });
   });
 
+  // ── Issue #145: run tagging API ──────────────────────────────────────────
+  describe("run tagging", () => {
+    const taggingConfig: AppConfig = { ...config, maxConcurrentRuns: 10 };
+
+    it("stores tags on run creation and exposes them in the run report", async () => {
+      const app = createApp({ config: taggingConfig });
+      const started = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        payload: { scenarioId: "xlm-payment", inputs: {}, tags: ["staging", "pre-prod"] },
+      });
+      expect(started.statusCode).toBe(202);
+      expect(started.json().tags).toEqual(["staging", "pre-prod"]);
+      const id = started.json().id as string;
+
+      await vi.waitFor(async () => {
+        const report = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+        expect(report.json().status).toBe("passed");
+        expect(report.json().tags).toEqual(["staging", "pre-prod"]);
+      });
+
+      const download = await app.inject({ method: "GET", url: `/api/v1/runs/${id}/report` });
+      expect(download.statusCode).toBe(200);
+      expect(download.json().tags).toEqual(["staging", "pre-prod"]);
+    });
+
+    it("filters runs by tag via GET /api/v1/runs?tag=<tag>", async () => {
+      const app = createApp({ config: taggingConfig });
+      const staging = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        payload: { scenarioId: "xlm-payment", tags: ["staging"] },
+      });
+      const preProd = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        payload: { scenarioId: "xlm-payment", tags: ["pre-prod"] },
+      });
+      const untagged = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        payload: { scenarioId: "xlm-payment" },
+      });
+      expect(staging.statusCode).toBe(202);
+      expect(preProd.statusCode).toBe(202);
+      expect(untagged.statusCode).toBe(202);
+
+      const filtered = await app.inject({ method: "GET", url: "/api/v1/runs?tag=staging" });
+      expect(filtered.statusCode).toBe(200);
+      expect(filtered.json().items.map((run: { id: string }) => run.id)).toEqual([staging.json().id]);
+
+      const none = await app.inject({ method: "GET", url: "/api/v1/runs?tag=unknown-tag" });
+      expect(none.statusCode).toBe(200);
+      expect(none.json().items).toEqual([]);
+    });
+
+    it.each([
+      ["too many tags", { tags: Array.from({ length: 11 }, (_, i) => `tag-${i}`) }],
+      ["a tag longer than 32 characters", { tags: ["x".repeat(33)] }],
+      ["a tag with invalid characters", { tags: ["bad tag!"] }],
+      ["a non-string tag entry", { tags: [123] }],
+      ["a non-array tags value", { tags: "staging" }],
+    ])("rejects %s with 400", async (_label, extra) => {
+      const response = await createApp({ config: taggingConfig }).inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        payload: { scenarioId: "xlm-payment", ...extra },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_REQUEST");
+    });
+  });
+
   // ── Issue #232: filter run history by creation-time range ────────────────
   describe("run history creation-time range filtering", () => {
     const filterConfig: AppConfig = { ...config, maxConcurrentRuns: 10 };
@@ -1523,6 +1596,50 @@ describe("SoroLink API", () => {
       const page = (await app.inject({ method: "GET", url: "/api/v1/runs?limit=2&offset=1" })).json();
       expect(page.items.map((run: { id: string }) => run.id)).toEqual([ids[1], ids[0]]);
       expect(page.offset).toBe(1);
+    });
+  });
+
+  // ── Issue #147: X-Request-ID propagation ─────────────────────────────────
+  describe("request correlation ID propagation", () => {
+    it("echoes an incoming X-Request-ID in the response header", async () => {
+      const response = await createApp().inject({
+        method: "GET",
+        url: "/health",
+        headers: { "x-request-id": "correlation-abc-123" },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["x-request-id"]).toBe("correlation-abc-123");
+    });
+
+    it("generates and echoes an X-Request-ID when none is supplied", async () => {
+      const response = await createApp().inject({ method: "GET", url: "/health" });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["x-request-id"]).toBeTruthy();
+      expect(typeof response.headers["x-request-id"]).toBe("string");
+    });
+
+    it("propagates the correlation ID into run lifecycle logs and Horizon gateway calls", async () => {
+      const events: RunLifecycleLog[] = [];
+      const execute = vi.fn(async (_scenario: Scenario, options?: LedgerExecutionOptions): Promise<LedgerExecution> => {
+        expect(options?.requestId).toBe("correlation-run-42");
+        return { steps: [], assertions: [] };
+      });
+      const app = createApp({
+        ledger: { execute },
+        runLogger: { info: (event) => events.push(event) },
+      });
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/v1/runs",
+        headers: { "x-request-id": "correlation-run-42" },
+        payload: { scenarioId: "xlm-payment", inputs: {} },
+      });
+      expect(response.statusCode).toBe(202);
+      expect(response.headers["x-request-id"]).toBe("correlation-run-42");
+
+      await vi.waitFor(() => expect(events).toHaveLength(2));
+      expect(events.every((event) => event.requestId === "correlation-run-42")).toBe(true);
+      expect(execute).toHaveBeenCalledOnce();
     });
   });
 

@@ -9,7 +9,7 @@ import { openApiDocument } from "./openapi.js";
 import { FixedWindowRateLimiter } from "./rate-limiter.js";
 import { RunService, type RunLifecycleLogger } from "./run-service.js";
 import { csvRunExport, EXPORT_CURSOR_MAX_LENGTH, ExportCursorCodec, jsonRunExport, type RowCursor } from "./run-export.js";
-import { InMemoryRunStore, type RunExportPosition, type RunExportRow, type RunHistoryCursor, type RunHistoryFilter } from "./run-store.js";
+import { InMemoryRunStore, decodeRunCursor, type RunExportPosition, type RunExportRow, type RunListFilter } from "./run-store.js";
 import { parseScenario, prepareScenario, parseScenarioSchemaOnly, prepareScenarioSchemaOnly, canonicalJson } from "./scenario-loader.js";
 import { scenarioSchemaV1, ScenarioValidationError, semverVersion, MAX_VALIDATION_ISSUES } from "./scenario-schema.js";
 import { createScenarioRegistry } from "./scenarios.js";
@@ -80,12 +80,23 @@ interface BuildAppOptions {
   readinessChecks?: { horizon?: ReadinessCheck; database?: ReadinessCheck };
 }
 
+/** Issue #145: run tagging bounds. */
+const RUN_TAG_MAX_COUNT = 10;
+const RUN_TAG_MAX_LENGTH = 32;
+const RUN_TAG_PATTERN = "^[a-z0-9][a-z0-9._-]*$";
+
 const runBodySchema = {
   type: "object", additionalProperties: false, required: ["scenarioId"],
   properties: {
     scenarioId: { type: "string", minLength: 1, maxLength: 64, pattern: "^[a-z0-9-]+$" },
     scenarioVersion: semverVersion,
     inputs: { type: "object", additionalProperties: false, default: {} },
+    tags: {
+      type: "array",
+      maxItems: RUN_TAG_MAX_COUNT,
+      uniqueItems: true,
+      items: { type: "string", minLength: 1, maxLength: RUN_TAG_MAX_LENGTH, pattern: RUN_TAG_PATTERN },
+    },
   },
 } as const;
 
@@ -131,6 +142,8 @@ const runsListQuerySchema = {
     scenarioId: { type: "string", minLength: 1, maxLength: 64, pattern: "^[a-z0-9-]+$" },
     createdAfter: { type: "string", minLength: 1, maxLength: 64 },
     createdBefore: { type: "string", minLength: 1, maxLength: 64 },
+    // Issue #145: filter run history by tag.
+    tag: { type: "string", minLength: 1, maxLength: RUN_TAG_MAX_LENGTH, pattern: RUN_TAG_PATTERN },
   },
 } as const;
 
@@ -476,8 +489,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
 
   // ── Issue #71: exact version run creation + Issue #72: idempotency ────────
-  app.post<{ Body: { scenarioId: string; scenarioVersion?: string; inputs?: Record<string, never> } }>("/api/v1/runs", { schema: { body: runBodySchema } }, async (request, reply) => {
-    const { scenarioId, scenarioVersion } = request.body;
+  app.post<{ Body: { scenarioId: string; scenarioVersion?: string; inputs?: Record<string, never>; tags?: string[] } }>("/api/v1/runs", { schema: { body: runBodySchema } }, async (request, reply) => {
+    const { scenarioId, scenarioVersion, tags } = request.body;
 
     // Resolve the scenario from the active catalogue source (issue #71).
     let scenario: ValidatedScenario | undefined;
@@ -509,8 +522,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     // Idempotency (issue #72, #234).
     const idempotencyKey = extractIdempotencyKey(request.headers["idempotency-key"]);
     if (idempotencyKey) {
-      const fingerprint = requestFingerprint({ scenarioId, scenarioVersion });
-      const outcome = await idempotency.insert(idempotencyKey, fingerprint, () => runs.start(scenario, request.id));
+      const fingerprint = requestFingerprint({ scenarioId, scenarioVersion, ...(tags !== undefined && { tags }) });
+      const outcome = await idempotency.insert(idempotencyKey, fingerprint, () => runs.start(scenario, request.id, { ...(tags !== undefined && { tags }) }));
       if (outcome.status === "conflict") {
         return reply.code(409).send(apiError("IDEMPOTENCY_CONFLICT", "The Idempotency-Key was already used with a different request body.", request.id));
       }
@@ -522,7 +535,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       return reply.code(202).send(await outcome.entry.result);
     }
 
-    return reply.code(202).send(await runs.start(scenario, request.id));
+    return reply.code(202).send(await runs.start(scenario, request.id, { ...(tags !== undefined && { tags }) }));
   });
 
   app.post("/api/v1/runs/definitions", async (request, reply) => {
@@ -557,6 +570,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       scenarioId?: string;
       createdAfter?: string;
       createdBefore?: string;
+      tag?: string;
     };
   }>("/api/v1/runs", { schema: { querystring: runsListQuerySchema } }, async (request, reply) => {
     const {
@@ -567,6 +581,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       scenarioId: rawScenarioId,
       createdAfter: rawCreatedAfter,
       createdBefore: rawCreatedBefore,
+      tag,
     } = request.query;
     const limit = rawLimit === undefined ? RUNS_PAGE_DEFAULT_LIMIT : parseIntegerText(rawLimit, 1, RUNS_PAGE_MAX_LIMIT);
     if (limit === undefined) {
@@ -609,33 +624,29 @@ export function buildApp(options: BuildAppOptions): AppInstance {
     }
 
     // Issue #233: opaque cursor pagination alongside the existing offset contract.
-    let cursor: RunHistoryCursor | undefined;
-    if (rawCursor !== undefined) {
-      cursor = decodeRunHistoryCursor(rawCursor);
-      if (cursor === undefined) {
-        return reply.code(400).send(apiError("INVALID_REQUEST", "cursor is not a valid pagination cursor.", request.id, ["cursor: malformed"]));
-      }
+    if (rawCursor !== undefined && decodeRunCursor(rawCursor) === undefined) {
+      return reply.code(400).send(apiError("INVALID_REQUEST", "cursor is not a valid pagination cursor.", request.id, ["cursor: malformed"]));
     }
-    if (cursor !== undefined && rawOffset !== undefined) {
+    if (rawCursor !== undefined && rawOffset !== undefined) {
       return reply.code(400).send(apiError("INVALID_REQUEST", "cursor and offset cannot be combined.", request.id, ["cursor and offset cannot be combined"]));
     }
 
-    const filter: RunHistoryFilter = {
+    const filter: RunListFilter = {
       ...(status !== undefined && { status }),
       ...(scenarioId !== undefined && { scenarioId }),
-      ...(createdAfterMs !== undefined && { createdAfterMs }),
-      ...(createdBeforeMs !== undefined && { createdBeforeMs }),
+      ...(rawCreatedAfter !== undefined && { createdFrom: rawCreatedAfter }),
+      ...(rawCreatedBefore !== undefined && { createdTo: rawCreatedBefore }),
+      // Issue #145: filter run history by tag.
+      ...(tag !== undefined && { tag }),
     };
-    const page = await runs.list(limit, offset, filter, cursor);
-    const nextCursor = page.hasMore && page.items.length > 0
-      ? encodeRunHistoryCursor({ createdAtMs: Date.parse(page.items[page.items.length - 1]!.createdAt), id: page.items[page.items.length - 1]!.id })
-      : undefined;
+    const page = await runs.list(limit, offset, { filter, ...(rawCursor !== undefined && { cursor: rawCursor }) });
     return {
       items: page.items.map((run) => withRetentionMetadata(run, options.config.runRetentionMs)),
       limit,
       offset,
+      ...(tag !== undefined && { tag }),
       ...(page.hasMore && { nextOffset: offset + page.items.length }),
-      ...(nextCursor !== undefined && { nextCursor }),
+      ...(page.nextCursor !== undefined && { nextCursor: page.nextCursor }),
     };
   });
 
@@ -1007,26 +1018,6 @@ function parseUtcTimestamp(value: string): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-/** Issue #233: encode the stable ordering key (createdAt, id) as an opaque cursor. */
-function encodeRunHistoryCursor(cursor: RunHistoryCursor): string {
-  return Buffer.from(JSON.stringify([cursor.createdAtMs, cursor.id]), "utf8").toString("base64url");
-}
-
-/** Issue #233: decode an opaque cursor, returning undefined for malformed input. */
-function decodeRunHistoryCursor(raw: string): RunHistoryCursor | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(raw)) return undefined;
-  try {
-    const decoded = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
-    if (!Array.isArray(decoded) || decoded.length !== 2) return undefined;
-    const [createdAtMs, id] = decoded as [unknown, unknown];
-    if (typeof createdAtMs !== "number" || !Number.isFinite(createdAtMs)) return undefined;
-    if (typeof id !== "string" || id.length === 0) return undefined;
-    return { createdAtMs, id };
-  } catch {
-    return undefined;
-  }
-}
-
 // ── Issue #43: structured logging helpers ─────────────────────────────────
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -1049,7 +1040,7 @@ function structuredLoggerOptions(level: string) {
     timestamp: () => `,"timestamp":"${new Date().toISOString()}"`,
     formatters: { level: (label: string) => ({ level: label }) },
     serializers: {
-      req: (request: { method?: string; url?: string }) => ({ method: request.method, url: request.url?.split("?", 1)[0] }),
+      req: (request: { method?: string; url?: string; id?: string }) => ({ method: request.method, url: request.url?.split("?", 1)[0], requestId: request.id }),
       res: (response: { statusCode?: number }) => ({ statusCode: response.statusCode }),
     },
     redact: { paths: ["req.headers", "headers", "*.secret", "*.secretKey", "*.seed"], remove: true },
