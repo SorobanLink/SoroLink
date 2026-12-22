@@ -79,6 +79,3 @@ main()
     console.error(`[prune-expired-idempotency] unexpected failure: ${redactError(error)}`);
     process.exitCode = 1;
   });
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>

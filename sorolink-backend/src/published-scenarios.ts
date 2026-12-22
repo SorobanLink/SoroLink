@@ -67,7 +67,6 @@ export function fingerprintRegistry(registry: ScenarioRegistry, generatedAt?: st
   }));
   return computeCatalogueFingerprint(entries, generatedAt);
 }
-=======
 
 /**
  * Issue #81: thrown by hydrate() when a persisted scenario_versions row

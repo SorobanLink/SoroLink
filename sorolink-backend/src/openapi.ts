@@ -27,9 +27,19 @@ const runRequestSchema = {
   },
 } as const;
 
+/** Issue #243: bounded status and elapsed time for each readiness check. */
+const readinessChecksSchema = {
+  type: "object",
+  required: ["horizon", "database"],
+  properties: {
+    horizon: { type: "object", required: ["status", "elapsedMs"], properties: { status: { enum: ["ready", "timeout", "unavailable"] }, elapsedMs: { type: "integer", minimum: 0 } } },
+    database: { type: "object", required: ["status", "elapsedMs"], properties: { status: { enum: ["disabled", "ready", "timeout", "unavailable"] }, elapsedMs: { type: "integer", minimum: 0 } } },
+  },
+} as const;
+
 const readinessSchema = {
   type: "object",
-  required: ["status", "network", "database", "services", "capacity"],
+  required: ["status", "network", "database", "services", "checks", "capacity"],
   properties: {
     status: { enum: ["ready", "unavailable"] },
     network: { const: "testnet" },
@@ -42,6 +52,7 @@ const readinessSchema = {
         database: { enum: ["disabled", "ready", "unavailable"] },
       },
     },
+    checks: readinessChecksSchema,
     /**
      * Effective run-capacity limits (issue #255). Exposes only the configured
      * concurrency limit and the number of currently active runs so operators
@@ -102,6 +113,7 @@ export function openApiDocument() {
           operationId: "getReadiness",
           description: [
             "Readiness probe. Performs GET /fee_stats against Horizon and, in persistence mode, SELECT 1 against the database. Use /health for liveness.",
+            "checks reports the status and elapsed milliseconds of each probe.",
             "The `capacity` detail exposes the configured maximum number of concurrently active runs and the current active-run count (issue #255).",
             "It contains no internal configuration keys or sensitive values, and remains available when metrics are disabled.",
           ].join(" "),
