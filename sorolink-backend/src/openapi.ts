@@ -186,7 +186,61 @@ export function openApiDocument() {
           },
         },
       },
-      "/api/v1/scenarios/validate": { post: { operationId: "validateScenario", description: "Without dryRun, validates the JSON Schema only. With ?dryRun=true, also validates account/asset/step/assertion references and operation feasibility without making Testnet calls.", parameters: [{ name: "dryRun", in: "query", required: false, schema: { type: "string", enum: ["true", "false"], default: "false" } }], requestBody: definitionBody(), responses: { "200": { description: "Validated scenario and content hash", content: { "application/json": { schema: { type: "object", required: ["valid", "scenarioId", "scenarioVersion", "schemaVersion", "contentHash"], properties: { valid: { const: true }, scenarioId: { type: "string" }, scenarioVersion: semverVersion, schemaVersion: { const: 1 }, contentHash: { type: "string" }, dryRun: { type: "boolean", const: true } } } } } }, "400": { description: "Invalid scenario with structured validation errors in dry-run mode", ...apiErrorContent }, "415": { description: "UNSUPPORTED_MEDIA_TYPE — Content-Type is not application/json, application/yaml, application/x-yaml, or text/yaml (issue #77)", ...apiErrorContent } } } },
+      "/api/v1/scenarios/validate": { post: { operationId: "validateScenario", description: "Without dryRun, validates the JSON Schema only. With ?dryRun=true, also validates account/asset/step/assertion references and operation feasibility without making Testnet calls.", parameters: [{ name: "dryRun", in: "query", required: false, schema: { type: "string", enum: ["true", "false"], default: "false" } }], requestBody: definitionBody(), responses: { "200": { description: "Validated scenario and content hash", content: { "application/json": { schema: { type: "object", required: ["valid", "scenarioId", "scenarioVersion", "schemaVersion", "contentHash"], properties: { valid: { const: true }, scenarioId: { type: "string" }, scenarioVersion: semverVersion, schemaVersion: { const: 1 }, contentHash: { type: "string" }, dryRun: { type: "boolean", const: true } } } } } }, "400": { description: "Invalid scenario with structured validation errors in dry-run mode", ...apiErrorContent }, "415": { description: "UNSUPPORTED_MEDIA_TYPE — Content-Type is not application/json, application/yaml, application/x-yaml, or text/yaml (issue #77), or UNSUPPORTED_CONTENT_ENCODING — Content-Encoding is not identity, gzip, or deflate", ...apiErrorContent } } } },
+      "/api/v1/scenarios/validate/bulk": {
+        post: {
+          operationId: "validateScenariosBulk",
+          summary: "Bulk validate bounded scenario definitions",
+          description: [
+            "Validates multiple JSON/YAML scenario definitions without executing them or making any ledger/Horizon calls.",
+            "Accepts a JSON body of the form { definitions: [...] } where each entry is a scenario definition object or a JSON/YAML string.",
+            "At most 20 definitions may be submitted per request; larger batches are rejected with 400 INVALID_REQUEST.",
+            "Returns exactly one result per input, in input order, each carrying its zero-based index and structured validation issues.",
+            "Definitions are never persisted and no runs are created.",
+          ].join(" "),
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["definitions"],
+                  properties: {
+                    definitions: {
+                      type: "array",
+                      minItems: 1,
+                      maxItems: 20,
+                      items: { oneOf: [{ $ref: "#/components/schemas/ScenarioV1" }, { type: "string" }] },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "One validation result per submitted definition",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["results", "total", "validCount", "invalidCount"],
+                    properties: {
+                      results: { type: "array", items: { $ref: "#/components/schemas/BulkValidationResult" } },
+                      total: { type: "integer", minimum: 1, maximum: 20 },
+                      validCount: { type: "integer", minimum: 0, maximum: 20 },
+                      invalidCount: { type: "integer", minimum: 0, maximum: 20 },
+                    },
+                  },
+                },
+              },
+            },
+            "400": { description: "INVALID_REQUEST — malformed body, empty definitions array, or more than 20 definitions", ...apiErrorContent },
+            "415": { description: "UNSUPPORTED_MEDIA_TYPE — Content-Type is not application/json, or UNSUPPORTED_CONTENT_ENCODING — Content-Encoding is not identity, gzip, or deflate", ...apiErrorContent },
+          },
+        },
+      },
       "/api/v1/scenarios/{scenarioId}/versions": { get: { operationId: "listScenarioVersions", description: "Rejects unknown query parameters, duplicate query keys, and non-integer-text limit/cursor values (decimals, scientific notation, empty strings) with 400 INVALID_REQUEST (issue #78).", parameters: [scenarioIdParameter, { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, { name: "cursor", in: "query", schema: { type: "integer", minimum: 1 } }], responses: { "200": { description: "Bounded immutable version history", content: { "application/json": { schema: { type: "object", required: ["items"], properties: { items: { type: "array", items: { $ref: "#/components/schemas/ScenarioSummary" } }, nextCursor: { type: "integer" } } } } } }, "400": { description: "INVALID_REQUEST — malformed scenarioId, limit, or cursor, or unknown query parameter", ...apiErrorContent }, "503": { description: "Persistence not enabled or unavailable", ...apiErrorContent } } } },
       "/api/v1/scenarios/{scenarioId}/versions/{version}": { get: { operationId: "getScenarioVersion", description: "Rejects a non-integer-text version path segment with 400 INVALID_REQUEST (issue #78).", parameters: [scenarioIdParameter, versionParameter], responses: { "200": { description: "Exact immutable scenario version", content: { "application/json": { schema: { $ref: "#/components/schemas/ScenarioV1" } } } }, "400": { description: "INVALID_REQUEST — malformed scenarioId or version", ...apiErrorContent }, "404": { description: "Not found", ...apiErrorContent } } } },
       "/api/v1/scenarios/{scenarioId}/versions/{version}/export": { get: { operationId: "exportScenarioVersion", description: "Rejects unknown query parameters, a non-integer-text version, or an unrecognised format with 400 INVALID_REQUEST (issue #78).", parameters: [scenarioIdParameter, versionParameter, { name: "format", in: "query", schema: { type: "string", enum: ["json", "yaml"], default: "json" } }], responses: { "200": { description: "Canonical version export", content: { "application/json": { schema: { $ref: "#/components/schemas/ScenarioV1" } }, "application/yaml": { schema: { type: "string" } } } }, "400": { description: "INVALID_REQUEST — malformed scenarioId, version, or format, or unknown query parameter", ...apiErrorContent }, "404": { description: "Not found", ...apiErrorContent } } } },
@@ -278,7 +332,7 @@ export function openApiDocument() {
             "202": { description: "Declarative run accepted", content: { "application/json": { schema: { $ref: "#/components/schemas/RunReport" } } }, headers: rateLimitHeaders },
             "400": { description: "Invalid scenario", ...apiErrorContent },
             "409": { description: "IDEMPOTENCY_CONFLICT — same key, different body", ...apiErrorContent },
-            "415": { description: "UNSUPPORTED_MEDIA_TYPE — Content-Type is not application/json, application/yaml, application/x-yaml, or text/yaml (issue #77)", ...apiErrorContent },
+            "415": { description: "UNSUPPORTED_MEDIA_TYPE — Content-Type is not application/json, application/yaml, application/x-yaml, or text/yaml (issue #77), or UNSUPPORTED_CONTENT_ENCODING — Content-Encoding is not identity, gzip, or deflate", ...apiErrorContent },
             "429": { description: "RATE_LIMITED — per-IP run creation quota exceeded", ...apiErrorContent, headers: rateLimitedHeaders },
             "503": { description: "IDEMPOTENCY_CAPACITY or RUNNER_AT_CAPACITY", ...apiErrorContent },
           },
@@ -434,6 +488,28 @@ export function openApiDocument() {
         Readiness: readinessSchema,
         CataloguedRunRequest: runRequestSchema,
         RunReport: runReportSchemaV1,
+        ValidationIssue: {
+          type: "object",
+          required: ["path", "message"],
+          properties: {
+            path: { type: "string", description: "JSON Pointer-ish location of the offending value." },
+            message: { type: "string" },
+            code: { type: "string" },
+          },
+        },
+        BulkValidationResult: {
+          type: "object",
+          required: ["index", "valid", "issues"],
+          properties: {
+            index: { type: "integer", minimum: 0, description: "Zero-based position of the input definition." },
+            valid: { type: "boolean" },
+            scenarioId: { type: "string" },
+            scenarioVersion: semverVersion,
+            schemaVersion: { const: 1 },
+            contentHash: { type: "string" },
+            issues: { type: "array", items: { $ref: "#/components/schemas/ValidationIssue" } },
+          },
+        },
         RunExportItem: {
           ...runReportSchemaV1,
           $id: "https://sorolink.dev/schemas/run-export-item-v1.json",

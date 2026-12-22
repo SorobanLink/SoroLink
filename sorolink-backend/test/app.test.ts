@@ -650,6 +650,153 @@ describe("SoroLink API", () => {
     expect(response.body).not.toContain("process.env");
   });
 
+  // ── Issue #256: capped validation error details ──────────────────────────
+  describe("validation error detail caps", () => {
+    it("caps validation issues for a maximum-size invalid scenario and reports truncation", async () => {
+      const definition = completeScenario() as any;
+      // Produce far more than the documented maximum number of validation issues.
+      definition.accounts = Array.from({ length: 200 }, (_, index) => ({
+        id: `account-${index}`,
+        generate: "not-a-boolean",
+        fund: "not-a-boolean",
+      }));
+      definition.steps = Array.from({ length: 200 }, (_, index) => ({
+        id: `step-${index}`,
+        type: "payment",
+        from: "missing",
+        to: "missing",
+        asset: "xlm",
+        amount: "not-a-number",
+      }));
+      definition.assertions = Array.from({ length: 200 }, () => ({ type: "unknownAssertion" }));
+
+      const response = await createApp({ config: { ...config, bodyLimitBytes: 256_000 } }).inject({
+        method: "POST",
+        url: "/api/v1/scenarios/validate",
+        payload: definition,
+      });
+
+      expect(response.statusCode).toBe(400);
+      const body = response.json();
+      expect(body.valid).toBe(false);
+      expect(body.errors).toBeInstanceOf(Array);
+      expect(body.errors.length).toBeLessThanOrEqual(50);
+      expect(body.error).toMatchObject({ code: "INVALID_SCENARIO", message: "Scenario definition is invalid." });
+      expect(body.error.details.length).toBeLessThanOrEqual(50);
+      expect(body.truncated).toBe(true);
+      expect(body.error.truncated).toBe(true);
+      for (const issue of body.errors) {
+        expect(issue.path.length).toBeLessThanOrEqual(256);
+        expect(issue.message.length).toBeLessThanOrEqual(256);
+      }
+    });
+
+    it("does not report truncation for a small invalid scenario", async () => {
+      const definition = completeScenario() as any;
+      definition.network = "mainnet";
+      const response = await createApp().inject({ method: "POST", url: "/api/v1/scenarios/validate", payload: definition });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().truncated).toBe(false);
+      expect(response.json().error.truncated).toBe(false);
+    });
+  });
+
+  // ── Issue #257: bulk validation endpoint ─────────────────────────────────
+  describe("bulk scenario validation", () => {
+    it("validates multiple JSON and YAML definitions without executing them", async () => {
+      const execute = vi.fn(async (_scenario: Scenario): Promise<LedgerExecution> => ({ steps: [], assertions: [] }));
+      const app = createApp({ ledger: { execute } });
+      const valid = completeScenario();
+      const invalid = { ...completeScenario(), network: "mainnet" };
+      const yaml = `schemaVersion: 1\nid: bulk-yaml\nversion: 1\nname: Bulk YAML\ndescription: Submitted as YAML.\nnetwork: testnet\naccounts:\n  - { id: sender, generate: true, fund: true }\n  - { id: recipient, generate: true, fund: true }\nassets:\n  - { id: xlm, type: native }\nsteps:\n  - { id: pay, type: payment, from: sender, to: recipient, asset: xlm, amount: \"1\" }\nassertions:\n  - { type: stepSucceeded, step: pay }\n`;
+
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/v1/scenarios/validate/bulk",
+        payload: {
+          definitions: [
+            { format: "json", definition: valid },
+            { format: "json", definition: invalid },
+            { format: "yaml", definition: yaml },
+          ],
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body.results).toHaveLength(3);
+      expect(body.results.map((result: { index: number }) => result.index)).toEqual([0, 1, 2]);
+      expect(body.results[0]).toMatchObject({ index: 0, valid: true, scenarioId: valid.id });
+      expect(body.results[1]).toMatchObject({ index: 1, valid: false });
+      expect(body.results[1].errors.length).toBeGreaterThan(0);
+      expect(body.results[2]).toMatchObject({ index: 2, valid: true, scenarioId: "bulk-yaml" });
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it("enforces the maximum batch size", async () => {
+      const execute = vi.fn(async (_scenario: Scenario): Promise<LedgerExecution> => ({ steps: [], assertions: [] }));
+      const app = createApp({ ledger: { execute } });
+      const definitions = Array.from({ length: 51 }, () => ({ format: "json", definition: completeScenario() }));
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/v1/scenarios/validate/bulk",
+        payload: { definitions },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_REQUEST");
+      expect(execute).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Issue #258: unsupported content encodings ────────────────────────────
+  describe("content encoding handling", () => {
+    it.each(["gzip", "br", "deflate", "zstd", "unknown-encoding"])(
+      "returns 415 for unsupported content-encoding %s",
+      async (encoding) => {
+        const response = await createApp().inject({
+          method: "POST",
+          url: "/api/v1/scenarios/validate",
+          headers: { "content-type": "application/json", "content-encoding": encoding },
+          payload: completeScenario(),
+        });
+        expect(response.statusCode).toBe(415);
+        expect(response.json().error).toMatchObject({ code: "UNSUPPORTED_MEDIA_TYPE" });
+        expect(response.json().error.requestId).toBeTruthy();
+      },
+    );
+
+    it("returns 415 for a malformed content-encoding value", async () => {
+      const response = await createApp().inject({
+        method: "POST",
+        url: "/api/v1/scenarios/validate",
+        headers: { "content-type": "application/json", "content-encoding": "gzip, , br" },
+        payload: completeScenario(),
+      });
+      expect(response.statusCode).toBe(415);
+      expect(response.json().error.code).toBe("UNSUPPORTED_MEDIA_TYPE");
+    });
+
+    it("still accepts identity-encoded JSON and YAML bodies", async () => {
+      const app = createApp();
+      const jsonResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/scenarios/validate",
+        headers: { "content-type": "application/json", "content-encoding": "identity" },
+        payload: completeScenario(),
+      });
+      expect(jsonResponse.statusCode).toBe(200);
+
+      const yaml = `schemaVersion: 1\nid: api-yaml-identity\nversion: 1\nname: API YAML\ndescription: Submitted as YAML.\nnetwork: testnet\naccounts:\n  - { id: sender, generate: true, fund: true }\n  - { id: recipient, generate: true, fund: true }\nassets:\n  - { id: xlm, type: native }\nsteps:\n  - { id: pay, type: payment, from: sender, to: recipient, asset: xlm, amount: \"1\" }\nassertions:\n  - { type: stepSucceeded, step: pay }\n`;
+      const yamlResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/scenarios/validate",
+        headers: { "content-type": "application/yaml", "content-encoding": "identity" },
+        payload: yaml,
+      });
+      expect(yamlResponse.statusCode).toBe(200);
+    });
+  });
+
   it("returns a consistent not-found envelope", async () => {
     const response = await createApp().inject({ method: "GET", url: "/api/v1/scenarios/unknown" });
     expect(response.statusCode).toBe(404);

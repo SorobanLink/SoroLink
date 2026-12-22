@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ScenarioDefinition } from "../src/domain.js";
 import { canonicalJson, contentHash, parseScenario, prepareScenario, ScenarioRegistry } from "../src/scenario-loader.js";
-import { SCENARIO_LIMITS, ScenarioValidationError } from "../src/scenario-schema.js";
+import { MAX_VALIDATION_ISSUES, SCENARIO_LIMITS, ScenarioValidationError } from "../src/scenario-schema.js";
 import { completeScenario } from "./fixtures.js";
 import { createScenarioRegistry } from "../src/scenarios.js";
 
@@ -65,6 +65,49 @@ assertions:
     const oversizedObject = completeScenario() as ScenarioDefinition & { padding?: string };
     oversizedObject.padding = "x".repeat(SCENARIO_LIMITS.definitionBytes);
     expect(() => prepareScenario(oversizedObject)).toThrow(ScenarioValidationError);
+  });
+
+  it("caps validation issues for maximum-size invalid input and reports truncation", () => {
+    const invalid = completeScenario();
+    invalid.steps = Array.from({ length: SCENARIO_LIMITS.steps }, (_, index) => ({
+      id: `pay-${index}`,
+      type: "payment" as const,
+      from: "issuer",
+      to: "nobody",
+      asset: "unknown",
+      amount: "-1",
+    }));
+    let caught: unknown;
+    try {
+      prepareScenario(invalid);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ScenarioValidationError);
+    const error = caught as ScenarioValidationError;
+    expect(error.issues.length).toBeLessThanOrEqual(MAX_VALIDATION_ISSUES);
+    expect(error.issues.length).toBe(MAX_VALIDATION_ISSUES);
+    expect(error.truncated).toBe(true);
+    expect(error.issues.some((issue) => /truncat/i.test(issue))).toBe(true);
+  });
+
+  it("bounds and sanitizes each validation issue path and message", () => {
+    const invalid = completeScenario();
+    const longId = `bad\u0000\u001b[31m${"x".repeat(SCENARIO_LIMITS.definitionBytes)}`;
+    invalid.steps[0] = { ...invalid.steps[0], id: longId } as typeof invalid.steps[0];
+    let caught: unknown;
+    try {
+      prepareScenario(invalid);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ScenarioValidationError);
+    const error = caught as ScenarioValidationError;
+    expect(error.issues.length).toBeGreaterThan(0);
+    for (const issue of error.issues) {
+      expect(issue.length).toBeLessThanOrEqual(512);
+      expect(issue).not.toMatch(/[\u0000-\u001f\u007f]/);
+    }
   });
 
   it("rejects YAML aliases and duplicate keys", () => {
