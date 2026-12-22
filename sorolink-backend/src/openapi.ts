@@ -1,5 +1,6 @@
 import { scenarioSchemaV1, semverVersion } from "./scenario-schema.js";
 import { runReportSchemaV1 } from "./report-schema.js";
+import { PUBLIC_ERROR_CODES } from "./errors.js";
 import { RUN_STATUSES } from "./domain.js";
 import { EXPORT_CURSOR_MAX_LENGTH } from "./run-export.js";
 
@@ -289,7 +290,7 @@ export function openApiDocument() {
             "404": { description: "Scenario not found", ...apiErrorContent },
             "409": { description: "SCENARIO_VERSION_MISMATCH — bundled version differs from requested, or IDEMPOTENCY_CONFLICT — same key, different body", ...apiErrorContent },
             "429": { description: "RATE_LIMITED — per-IP run creation quota exceeded", ...apiErrorContent, headers: rateLimitedHeaders },
-            "503": { description: "IDEMPOTENCY_CAPACITY or RUNNER_AT_CAPACITY", ...apiErrorContent },
+            "503": { description: "IDEMPOTENCY_CAPACITY, RUNNER_AT_CAPACITY, or DATABASE_POOL_EXHAUSTED", ...apiErrorContent },
           },
         },
         get: {
@@ -334,7 +335,7 @@ export function openApiDocument() {
             "409": { description: "IDEMPOTENCY_CONFLICT — same key, different body", ...apiErrorContent },
             "415": { description: "UNSUPPORTED_MEDIA_TYPE — Content-Type is not application/json, application/yaml, application/x-yaml, or text/yaml (issue #77), or UNSUPPORTED_CONTENT_ENCODING — Content-Encoding is not identity, gzip, or deflate", ...apiErrorContent },
             "429": { description: "RATE_LIMITED — per-IP run creation quota exceeded", ...apiErrorContent, headers: rateLimitedHeaders },
-            "503": { description: "IDEMPOTENCY_CAPACITY or RUNNER_AT_CAPACITY", ...apiErrorContent },
+            "503": { description: "IDEMPOTENCY_CAPACITY, RUNNER_AT_CAPACITY, or DATABASE_POOL_EXHAUSTED", ...apiErrorContent },
           },
         },
       },
@@ -539,7 +540,7 @@ export function openApiDocument() {
               type: "object",
               required: ["code", "message", "requestId", "details"],
               properties: {
-                code: { type: "string" },
+                code: { type: "string", enum: [...PUBLIC_ERROR_CODES] },
                 message: { type: "string" },
                 requestId: { type: "string" },
                 details: { type: "array", items: { type: "string" }, maxItems: 50 },
@@ -555,6 +556,13 @@ export function openApiDocument() {
 const apiErrorContent = {
   content: { "application/json": { schema: { $ref: "#/components/schemas/ApiErrorEnvelope" } } },
 } as const;
+
+/**
+ * Authoritative list of public error codes (issue #248). Re-exported from the
+ * runtime catalogue so the OpenAPI document and API documentation can be
+ * validated against a single source of truth.
+ */
+export const publicErrorCodes = PUBLIC_ERROR_CODES;
 
 const rateLimitHeaders = {
   "X-RateLimit-Limit": { schema: { type: "integer" }, description: "Maximum requests allowed in the configured fixed window." },

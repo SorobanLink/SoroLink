@@ -277,6 +277,9 @@ export class PostgresRunStore implements RunStore {
   }
 
   async list(limit: number, offset: number, options: RunListOptions = {}): Promise<RunPage> {
+    // Issue #250: keep the history query on the documented bounded filter
+    // (retention predicate + newest-first (created_at, run_id) ordering) so the
+    // planner can use the run-history index instead of scanning the table.
     const filter = options.filter;
     const cursor = options.cursor ? decodeRunCursor(options.cursor) : undefined;
     const params: unknown[] = [limit + 1, cursor ? 0 : offset, this.retentionMs];

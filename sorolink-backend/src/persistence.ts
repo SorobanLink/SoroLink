@@ -45,5 +45,11 @@ export class PersistenceCoordinator {
     catch (error) { this.state = "unavailable"; throw error; }
   }
 
+  assertReadyForRuns(): void {
+    if (this.state === "unavailable") {
+      throw new Error("Persistence is unavailable; runs cannot be started");
+    }
+  }
+
   async close(): Promise<void> { await this.database?.close(); }
 }

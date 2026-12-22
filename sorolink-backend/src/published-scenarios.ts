@@ -120,9 +120,72 @@ interface VersionRow {
 }
 
 export class PublishedScenarioRepository {
+  private integrityFailure: ScenarioIntegrityError | undefined;
+
   constructor(private readonly database: Database) {}
 
+  /**
+   * Issue #249: once a catalogue integrity check has failed, the repository
+   * fails closed — it refuses to serve any catalogue data (including a
+   * partial list) until the process is restarted with a clean catalogue.
+   */
+  private assertHealthy(): void {
+    if (this.integrityFailure) throw this.integrityFailure;
+  }
+
+  private failClosed(error: unknown): never {
+    const integrityError = error instanceof ScenarioIntegrityError ? error : new ScenarioIntegrityError();
+    this.integrityFailure = integrityError;
+    throw integrityError;
+  }
+
+  /**
+   * Issue #249: verify the whole published catalogue up front so that
+   * duplicate identifiers, invalid version history, and content-hash
+   * mismatches fail closed at startup instead of surfacing later as a
+   * silently partial scenario list.
+   */
+  async verifyCatalogue(): Promise<void> {
+    this.assertHealthy();
+    try {
+      await this.verifyAllRows();
+    } catch (error) {
+      this.failClosed(error);
+    }
+  }
+
+  private async verifyAllRows(): Promise<void> {
+    const rows = await this.database.query<VersionRow & { scenario_id: string; public_slug: string }>(`SELECT
+      s.id AS scenario_id, s.public_slug, sv.version_number, sv.schema_version, sv.content_hash, sv.definition, sv.created_at
+      FROM scenarios s JOIN scenario_versions sv ON sv.scenario_id = s.id
+      WHERE s.visibility = 'published' AND s.status = 'active'
+      ORDER BY s.public_slug, sv.version_number DESC`);
+    const seenSlugs = new Set<string>();
+    const seenScenarioIds = new Set<string>();
+    let previous: { slug: string; scenarioId: string; version: number } | undefined;
+    for (const row of rows.rows) {
+      if (seenSlugs.has(row.public_slug) || seenScenarioIds.has(row.scenario_id)) {
+        // Duplicate published identifier (or a scenario with more than one
+        // published row) — the catalogue cannot be resolved unambiguously.
+        if (previous && previous.slug === row.public_slug) throw new ScenarioIntegrityError();
+      }
+      if (previous && previous.slug === row.public_slug) {
+        // Version history must be strictly descending and contiguous.
+        if (row.version_number >= previous.version || row.version_number !== previous.version - 1) {
+          throw new ScenarioIntegrityError();
+        }
+      } else if (row.version_number < 1) {
+        throw new ScenarioIntegrityError();
+      }
+      verifyIntegrity(row);
+      seenSlugs.add(row.public_slug);
+      seenScenarioIds.add(row.scenario_id);
+      previous = { slug: row.public_slug, scenarioId: row.scenario_id, version: row.version_number };
+    }
+  }
+
   async reconcile(registry: ScenarioRegistry): Promise<void> {
+    this.assertHealthy();
     for (const summary of registry.list()) {
       const fixture = registry.find(summary.id);
       if (fixture) await this.database.transaction((client) => reconcileFixture(client, fixture));
@@ -137,6 +200,7 @@ export class PublishedScenarioRepository {
    * and bundled fixtures have not changed in between.
    */
   async dryRunReconcile(registry: ScenarioRegistry): Promise<FixtureDryRunReport> {
+    this.assertHealthy();
     const entries: FixtureDryRunEntry[] = [];
     for (const summary of registry.list()) {
       const fixture = registry.find(summary.id);
@@ -154,6 +218,7 @@ export class PublishedScenarioRepository {
   }
 
   async list(): Promise<ScenarioSummary[]> {
+    this.assertHealthy();
     const result = await this.database.query<VersionRow & { public_slug: string }>(`SELECT
       s.public_slug, sv.version_number, sv.content_hash, sv.definition, sv.schema_version, sv.created_at
       FROM scenarios s JOIN LATERAL (
@@ -162,17 +227,39 @@ export class PublishedScenarioRepository {
       ) sv ON true
       WHERE s.visibility = 'published' AND s.status = 'active'
       ORDER BY s.public_slug`);
+    // Issue #249: never serve a partial catalogue — every row is verified
+    // before any summary is returned.
+    const seen = new Set<string>();
+    for (const row of result.rows) {
+      if (seen.has(row.public_slug)) this.failClosed(new ScenarioIntegrityError());
+      seen.add(row.public_slug);
+      try {
+        verifyIntegrity(row);
+      } catch (error) {
+        this.failClosed(error);
+      }
+    }
     return result.rows.map((row) => ({ id: row.public_slug, version: semanticVersionOf(row.definition), name: row.definition.name, description: row.definition.description, contentHash: row.content_hash }));
   }
 
   async latest(slug: string): Promise<ValidatedScenario | undefined> {
+    this.assertHealthy();
     const result = await this.database.query<VersionRow>(`${versionSelect} WHERE s.public_slug = $1 AND s.visibility = 'published' AND s.status = 'active' ORDER BY sv.version_number DESC LIMIT 1`, [slug]);
-    return hydrate(result.rows[0]);
+    return this.hydrateOrFail(result.rows[0]);
   }
 
   async version(slug: string, version: number): Promise<ValidatedScenario | undefined> {
+    this.assertHealthy();
     const result = await this.database.query<VersionRow>(`${versionSelect} WHERE s.public_slug = $1 AND s.visibility = 'published' AND sv.version_number = $2`, [slug, version]);
-    return hydrate(result.rows[0]);
+    return this.hydrateOrFail(result.rows[0]);
+  }
+
+  private hydrateOrFail(row: VersionRow | undefined): ValidatedScenario | undefined {
+    try {
+      return hydrate(row);
+    } catch (error) {
+      this.failClosed(error);
+    }
   }
 
   /**
@@ -181,13 +268,15 @@ export class PublishedScenarioRepository {
    * (integer `version` N) are matched as "N.0.0".
    */
   async semanticVersion(slug: string, version: string): Promise<ValidatedScenario | undefined> {
+    this.assertHealthy();
     const result = await this.database.query<VersionRow>(`${versionSelect} WHERE s.public_slug = $1 AND s.visibility = 'published'
       AND (sv.definition->>'version' = $2 OR (jsonb_typeof(sv.definition->'version') = 'number' AND (sv.definition->>'version') || '.0.0' = $2))
       ORDER BY sv.version_number DESC LIMIT 1`, [slug, version]);
-    return hydrate(result.rows[0]);
+    return this.hydrateOrFail(result.rows[0]);
   }
 
   async history(slug: string, limit: number, cursor?: number): Promise<{ items: ScenarioVersionSummary[]; nextCursor?: number }> {
+    this.assertHealthy();
     const values: unknown[] = [slug, limit + 1];
     const cursorClause = cursor === undefined ? "" : "AND sv.version_number < $3";
     if (cursor !== undefined) values.push(cursor);
@@ -199,6 +288,7 @@ export class PublishedScenarioRepository {
   }
 
   async export(slug: string, version: number, format: "json" | "yaml"): Promise<string | undefined> {
+    this.assertHealthy();
     const scenario = await this.version(slug, version);
     if (!scenario) return undefined;
     const { contentHash: _contentHash, ...definition } = scenario;
@@ -231,6 +321,12 @@ const versionSelect = `SELECT sv.version_number, sv.schema_version, sv.content_h
   FROM scenarios s JOIN scenario_versions sv ON sv.scenario_id = s.id`;
 
 export async function reconcileFixture(client: Queryable, fixture: ValidatedScenario): Promise<void> {
+  // Issue #249: refuse to publish a fixture whose own identity is invalid.
+  try {
+    verifyIntegrity({ version_number: 1, schema_version: 1, content_hash: fixture.contentHash, definition: fixture, created_at: new Date() });
+  } catch {
+    throw new ScenarioIntegrityError();
+  }
   const scenario = await client.query<{ id: string }>(`INSERT INTO scenarios(public_slug, origin, visibility, status)
     VALUES ($1, 'bundled', 'published', 'active')
     ON CONFLICT (public_slug) DO UPDATE SET public_slug = EXCLUDED.public_slug
@@ -241,6 +337,14 @@ export async function reconcileFixture(client: Queryable, fixture: ValidatedScen
   await client.query("SELECT id FROM scenarios WHERE id = $1 FOR UPDATE", [scenarioId]);
   const latest = await client.query<VersionRow>("SELECT version_number, schema_version, content_hash, definition, created_at FROM scenario_versions WHERE scenario_id = $1 ORDER BY version_number DESC LIMIT 1", [scenarioId]);
   const existing = latest.rows[0];
+  if (existing) {
+    // Issue #249: never build on top of a corrupt version history.
+    try {
+      verifyIntegrity(existing);
+    } catch {
+      throw new ScenarioIntegrityError();
+    }
+  }
   if (existing && comparable(existing.definition) === comparable(fixture)) return;
   const version = (existing?.version_number ?? 0) + 1;
   // Issue #42: the fixture's own semantic version is published as-is;
@@ -326,4 +430,20 @@ function verifyIntegrity(row: VersionRow): ValidatedScenario {
     throw new ScenarioIntegrityError();
   }
   return { ...validated, contentHash: row.content_hash };
+}
+
+/**
+ * Issue #249: verify a full version history for a single scenario. The
+ * history must be contiguous, strictly descending, and every row must pass
+ * integrity verification; otherwise the catalogue fails closed.
+ */
+export function verifyVersionHistory(rows: VersionRow[]): void {
+  let previous: number | undefined;
+  for (const row of rows) {
+    if (!Number.isInteger(row.version_number) || row.version_number < 1) throw new ScenarioIntegrityError();
+    if (previous !== undefined && row.version_number >= previous) throw new ScenarioIntegrityError();
+    if (previous !== undefined && row.version_number !== previous - 1) throw new ScenarioIntegrityError();
+    verifyIntegrity(row);
+    previous = row.version_number;
+  }
 }

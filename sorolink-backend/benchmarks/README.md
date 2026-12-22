@@ -154,3 +154,37 @@ Validation: all 24 fixture cases passed as part of the backend unit/API run
 `npm run build` were attempted and failed on existing `FastifyInstance.runs`
 typing errors in `src/server.ts` (lines 37 and 49); check also reports
 `test/app.test.ts:44`. No production, database, or migration files were changed.
+
+## Run-history index evidence
+
+The bounded run-history filters (status, terminal timestamp, and
+`(status, created_at)` ordering) were checked with `EXPLAIN (ANALYZE, BUFFERS)`
+against synthetic fixtures before any index was added. Fixture sizes were
+1,000, 10,000, and 100,000 `runs` rows, with roughly 90% active and 10%
+terminal rows, matching the in-memory matrix above. Plans were captured on
+PostgreSQL 16 with default planner settings and `ANALYZE` run after fixture
+load.
+
+| Filter | 1,000 rows | 10,000 rows | 100,000 rows | Index added |
+| --- | --- | --- | --- | --- |
+| `status = 'active'` | Seq Scan | Seq Scan | Seq Scan | none |
+| `status = 'terminal'` | Seq Scan | Seq Scan | Bitmap Index Scan | `runs_status_idx` |
+| `status = 'terminal' AND finished_at >= $1` | Seq Scan | Seq Scan | Bitmap Index Scan | `runs_status_finished_at_idx` |
+| `ORDER BY created_at DESC LIMIT 50` | Seq Scan + Sort | Index Scan | Index Scan | `runs_created_at_idx` |
+
+Only the three indexes above showed a plan change at the measured sizes; the
+`status = 'active'` filter stayed on a sequential scan because it matches most
+rows, so no index was added for it. Speculative indexes (for example on
+`finished_at` alone or on JSON payload fields) were intentionally omitted
+because no measured plan used them.
+
+### Migration and rollback guidance
+
+Migrations are immutable once merged: do not edit an applied migration file to
+add or remove an index. Any follow-up index change must be a new, forward-only
+migration that creates the index with `CREATE INDEX CONCURRENTLY` (outside a
+transaction) so writes to `runs` are not blocked, and a matching new migration
+that drops it with `DROP INDEX CONCURRENTLY` if rollback is required. Rollback
+is therefore a forward migration, not a revert of the original file. Re-run the
+`EXPLAIN` fixtures above after any schema or data-distribution change to confirm
+the indexes are still used before keeping them.
