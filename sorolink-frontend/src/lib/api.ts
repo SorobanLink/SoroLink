@@ -73,6 +73,13 @@ export class ApiError extends Error {
     message: string,
     readonly code: string,
     readonly status: number,
+    /**
+     * Issue #269: the backend's per-request correlation ID, when present,
+     * so a user can hand it to support to correlate with backend logs.
+     * Intentionally never includes stack traces, request bodies, or other
+     * backend internals -- only this opaque ID string.
+     */
+    readonly requestId?: string,
   ) {
     super(message);
   }
@@ -296,6 +303,7 @@ async function request<T>(url: string, init: RequestInit | undefined, validate: 
       error && typeof error.message === "string" ? error.message : "The request failed.",
       error && typeof error.code === "string" ? error.code : "UNKNOWN_ERROR",
       response.status,
+      error && typeof error.requestId === "string" ? error.requestId : undefined,
     );
   }
   if (!validate(data)) throw new ApiError(invalidResponseMessage, "INVALID_RESPONSE", response.status);

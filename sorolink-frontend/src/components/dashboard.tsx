@@ -280,6 +280,8 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Issue #269: the backend-correlated request ID for the current run-start error, if any. */
+  const [errorRequestId, setErrorRequestId] = useState<string | null>(null);
   const [catalogueError, setCatalogueError] = useState<string | null>(null);
   const [pollingError, setPollingError] = useState<string | null>(null);
   const [consecutiveFailures, setConsecutiveFailures] = useState(0);
@@ -946,9 +948,21 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
 
   const selected = useMemo(() => scenarios.find(isSelected), [scenarios, isSelected]);
 
+  /**
+   * Issue #271: a `disabled` button attribute only takes effect after React
+   * commits the re-render, so two activations in the same tick (e.g. a
+   * fast double-click, or two keyboard-shortcut triggers before paint) can
+   * both reach this function while `starting` is still `false`. This ref is
+   * checked and set synchronously, before any `await`, so the second
+   * concurrent call is always rejected even though component state hasn't
+   * re-rendered yet.
+   */
+  const submissionInFlightRef = useRef(false);
+
   async function handleRun(scenarioIdOverride?: unknown) {
     const targetScenarioId = typeof scenarioIdOverride === "string" ? scenarioIdOverride : selectedId;
     if (!targetScenarioId) return;
+    if (submissionInFlightRef.current) return;
     // #146 — The backend runs the latest version unless told otherwise, so an
     // older version has to be requested explicitly.
     const targetVersion = typeof scenarioIdOverride === "string" ? run?.scenarioVersion : selected?.version;
@@ -959,16 +973,21 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
     setImportError(null);
     setViewMode("report");
     if (rateLimitCountdown !== null) return;
+    submissionInFlightRef.current = true;
     setStarting(true);
     setError(null);
+    setErrorRequestId(null);
     pollAttemptRef.current = 0;
     lastRunIdRef.current = null;
     setRun(null);
     try {
-      const key = crypto.randomUUID();
+      // Issue #271: reuse the same idempotency key for a retry of this
+      // request; only rotate to a fresh key once this attempt succeeds, so
+      // retrying after a failure (e.g. a dropped connection) still
+      // deduplicates against the original attempt server-side.
       const newRun = await (olderVersion
-        ? startRun(targetScenarioId, key, olderVersion)
-        : startRun(targetScenarioId, key));
+        ? startRun(targetScenarioId, runIdempotencyKey, olderVersion)
+        : startRun(targetScenarioId, runIdempotencyKey));
       setRun(newRun);
       setRunIdempotencyKey(crypto.randomUUID());
       const newParams = new URLSearchParams(searchParams?.toString() ?? "");
@@ -989,10 +1008,13 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
           });
         }, 1000);
         setError(`Rate limited. Retry in ${delay}s.`);
+        setErrorRequestId(null);
       } else {
         setError(readError(reason));
+        setErrorRequestId(reason instanceof ApiError ? reason.requestId ?? null : null);
       }
     } finally {
+      submissionInFlightRef.current = false;
       setStarting(false);
     }
   }
@@ -1226,7 +1248,28 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
           </button>
         </div>
 
-        {error && <div className="error-banner" role="alert"><WarningIcon /><div><strong>Couldn&apos;t complete the request</strong><span>{error}</span></div></div>}
+        {error && (
+          <div className="error-banner" role="alert">
+            <WarningIcon />
+            <div>
+              <strong>Couldn&apos;t complete the request</strong>
+              <span>{error}</span>
+              {errorRequestId && (
+                <div style={{ marginTop: "6px", fontSize: "11px", display: "flex", alignItems: "center", gap: "6px" }}>
+                  <span>Request ID: <code>{errorRequestId}</code></span>
+                  <button
+                    type="button"
+                    className="copy-button"
+                    aria-label={`Copy request ID ${errorRequestId}`}
+                    onClick={() => { void navigator.clipboard?.writeText(errorRequestId); }}
+                  >
+                    Copy
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
         {pollingError && (
           <div className="error-banner" role="alert">
             <WarningIcon />
@@ -1581,7 +1624,12 @@ export function describeRecentRunsForAnnouncement(runs: RunReport[]): string {
   return `${runs.length} recent run${runs.length === 1 ? "" : "s"}. Most recent: ${latest.scenarioId}, ${latest.status}.`;
 }
 
-function RecentRunsPanel({
+/** Issue #268: initial bounded window of rendered recent-run rows. */
+export const RECENT_RUNS_VISIBLE_WINDOW = 20;
+/** Issue #268: how many additional rows "Show more" reveals per activation. */
+export const RECENT_RUNS_WINDOW_STEP = 20;
+
+export function RecentRunsPanel({
   runs,
   activeRunId,
   scenarios,
@@ -1628,6 +1676,15 @@ function RecentRunsPanel({
     lastAnnouncedRef.current = announcement;
     setLiveAnnouncement(announcement);
   }, [announcement]);
+
+  // Issue #268: render only a bounded window of rows at a time, rather than
+  // every run in history, so a very long session history doesn't force the
+  // browser to render (and keep in the a11y/focus tree) thousands of rows
+  // at once. "Show more" grows the window without any removed-dependency
+  // virtualization library, per the issue's explicit out-of-scope note.
+  const [visibleCount, setVisibleCount] = useState(RECENT_RUNS_VISIBLE_WINDOW);
+  const visibleRuns = runs.slice(0, visibleCount);
+  const hasMore = runs.length > visibleCount;
 
   return (
     <section className="recent-runs" aria-labelledby="recent-runs-heading">
@@ -1686,28 +1743,40 @@ function RecentRunsPanel({
             : "No completed runs yet in this session. Finished runs will appear here."}
         </p>
       ) : (
-        <ul className="recent-runs__list">
-          {runs.map((entry) => {
-            const completedIso = entry.completedAt ?? entry.createdAt;
-            const scenarioName = runScenarioName(scenarios, entry);
-            const isActive = entry.id === activeRunId;
-            return (
-              <li key={entry.id}>
-                <button
-                  type="button"
-                  className={`recent-run ${isActive ? "active" : ""}`}
-                  aria-current={isActive ? "true" : undefined}
-                  aria-label={`Load run ${entry.id}: ${scenarioName}, ${entry.status}, completed ${formatLocaleDateTime(completedIso)}`}
-                  onClick={() => onSelect(entry)}
-                >
-                  <code className="recent-run__scenario">{entry.scenarioId}</code>
-                  <StatusBadge status={entry.status} />
-                  <time className="recent-run__time" dateTime={completedIso}>{formatLocaleDateTime(completedIso)}</time>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+        <>
+          <ul className="recent-runs__list" data-testid="recent-runs-list">
+            {visibleRuns.map((entry) => {
+              const completedIso = entry.completedAt ?? entry.createdAt;
+              const scenarioName = runScenarioName(scenarios, entry);
+              const isActive = entry.id === activeRunId;
+              return (
+                <li key={entry.id}>
+                  <button
+                    type="button"
+                    className={`recent-run ${isActive ? "active" : ""}`}
+                    aria-current={isActive ? "true" : undefined}
+                    aria-label={`Load run ${entry.id}: ${scenarioName}, ${entry.status}, completed ${formatLocaleDateTime(completedIso)}`}
+                    onClick={() => onSelect(entry)}
+                  >
+                    <code className="recent-run__scenario">{entry.scenarioId}</code>
+                    <StatusBadge status={entry.status} />
+                    <time className="recent-run__time" dateTime={completedIso}>{formatLocaleDateTime(completedIso)}</time>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {hasMore && (
+            <button
+              type="button"
+              className="run-button run-button--secondary"
+              style={{ padding: "8px 14px", minWidth: "auto", fontSize: "12px", marginTop: "8px" }}
+              onClick={() => setVisibleCount((prev) => prev + RECENT_RUNS_WINDOW_STEP)}
+            >
+              Show more ({runs.length - visibleCount} remaining)
+            </button>
+          )}
+        </>
       )}
 
       {isPersisted && (
