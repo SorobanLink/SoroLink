@@ -1569,6 +1569,18 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
 
 // #6 — Session "Recent runs" panel. Each entry is a native button, so the
 // list is reachable with Tab and activated with Enter/Space.
+/**
+ * Issue #274: the single most-recently-completed run's identity drives the
+ * accessible announcement. Keyed on id+status so a run transitioning from
+ * running to passed/failed announces once, but re-renders with the same
+ * head entry (e.g. selecting a different recent run) do not re-announce.
+ */
+export function describeRecentRunsForAnnouncement(runs: RunReport[]): string {
+  if (runs.length === 0) return "No completed runs yet.";
+  const [latest] = runs;
+  return `${runs.length} recent run${runs.length === 1 ? "" : "s"}. Most recent: ${latest.scenarioId}, ${latest.status}.`;
+}
+
 function RecentRunsPanel({
   runs,
   activeRunId,
@@ -1607,9 +1619,23 @@ function RecentRunsPanel({
   const isPersisted = mode === "persisted";
   const filtersActive = statusFilter !== "all" || scenarioFilter !== "";
 
+  const announcement = useMemo(() => describeRecentRunsForAnnouncement(runs), [runs]);
+  const lastAnnouncedRef = useRef<string | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (lastAnnouncedRef.current === announcement) return;
+    lastAnnouncedRef.current = announcement;
+    setLiveAnnouncement(announcement);
+  }, [announcement]);
+
   return (
     <section className="recent-runs" aria-labelledby="recent-runs-heading">
       <h3 id="recent-runs-heading" className="label">Recent runs</h3>
+
+      <p className="sr-only" role="status" aria-live="polite" data-testid="recent-runs-live-region">
+        {liveAnnouncement}
+      </p>
 
       <div className="recent-runs__filters" role="group" aria-label="Run history filters">
         <div className="recent-runs__status-filters" role="group" aria-label="Filter runs by status">
