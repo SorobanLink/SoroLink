@@ -9,6 +9,7 @@ The documentation source for the SoroLink project.
 - [Backend API contract](./API.md)
 - [Backend environment variables](./ENVIRONMENT.md)
 - [Scenario format](./SCENARIOS.md)
+- [Scenario security best practices](./SCENARIO_SECURITY.md)
 - [Terminology glossary](./GLOSSARY.md)
 - [Dependency license policy](./LICENSE_COMPLIANCE.md)
 - [Issued asset payment lifecycle](./LIFECYCLE_ISSUED_ASSET_PAYMENT.md)
