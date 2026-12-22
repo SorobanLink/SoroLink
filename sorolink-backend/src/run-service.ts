@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { LedgerGateway, RunError, RunReport, RunSummary, ValidatedScenario } from "./domain.js";
 import type { RunPage, RunStore } from "./run-store.js";
-import { RunAlreadyTerminalError, RunCapacityError, RunNotFoundError, RunTimeoutError, SafeRunError, ShutdownError, withTimeout } from "./errors.js";
+import { OptimisticConcurrencyError, RunAlreadyTerminalError, RunCapacityError, RunNotFoundError, RunTimeoutError, SafeRunError, ShutdownError, withTimeout } from "./errors.js";
 import { isStableStellarErrorCode } from "./stellar-error-interpreter.js";
 
 const emptySummary = (): RunSummary => ({
@@ -49,6 +49,22 @@ export interface RunLifecycleLog {
 export interface RunLifecycleLogger {
   info(fields: RunLifecycleLog): void;
 }
+
+export interface RunCapacitySnapshot {
+  configuredMaxConcurrentRuns: number;
+  activeRuns: number;
+  draining: boolean;
+}
+
+/**
+ * Outcome of a run finalization attempt.  When a concurrent writer has already
+ * persisted a newer terminal state, the store rejects the stale write with an
+ * OptimisticConcurrencyError; in that case we keep the newest persisted report
+ * instead of overwriting it and surface it as a `conflict` result.
+ */
+export type RunFinalizationResult =
+  | { outcome: "persisted"; report: RunReport }
+  | { outcome: "conflict"; report: RunReport | undefined };
 
 /**
  * Sanitized run status update emitted to status-stream subscribers.
@@ -103,7 +119,6 @@ function sanitizeUpdate(run: RunReport): RunStatusUpdate {
     ...(run.error !== undefined && { error: sanitizeError(run.error) }),
   };
 }
-=======
 
 export class RunService {
   #activeRuns = 0;
@@ -144,6 +159,20 @@ export class RunService {
   }
 
   /**
+   * Effective run-capacity limits for readiness reporting.  Exposes only the
+   * configured concurrency ceiling, the current active-run count and the
+   * draining flag — never internal configuration or sensitive values.  Works
+   * independently of whether metrics collection is enabled.
+   */
+  getCapacity(): RunCapacitySnapshot {
+    return {
+      configuredMaxConcurrentRuns: this.options.maxConcurrentRuns,
+      activeRuns: this.#activeRuns,
+      draining: this.#draining,
+    };
+  }
+
+  /**
    * Signal that no new runs should be accepted, then wait for all active
    * executions to finish or be cancelled.  The caller controls the outer
    * deadline — call with a wrapping Promise.race / setTimeout as needed.
@@ -167,7 +196,14 @@ export class RunService {
     await Promise.allSettled(ids.map(async (id) => {
       const run = await this.store.get(id);
       if (!run || run.status === "passed" || run.status === "failed" || run.status === "cancelled") return;
-      await this.store.update(id, { status: "cancelled", completedAt: new Date(this.now()).toISOString(), error: structuredClone(shutdown) });
+      try {
+        await this.store.update(id, { status: "cancelled", completedAt: new Date(this.now()).toISOString(), error: structuredClone(shutdown) });
+      } catch (error) {
+        // A concurrent writer already finalized this run; keep the newest
+        // persisted evidence rather than overwriting it with stale state.
+        if (error instanceof OptimisticConcurrencyError) return;
+        throw error;
+      }
     }));
     for (const id of ids) this.#cancelControllers.get(id)?.abort(new ShutdownError());
     if (this.#activePromises.size > 0) {
@@ -291,16 +327,27 @@ export class RunService {
 
     // Mark cancelled in the store now so subsequent GETs reflect the cancellation
     // even before the in-flight execution has fully unwound.
-    const cancelled = await this.store.update(id, {
-      status: "cancelled",
-      completedAt: new Date(this.now()).toISOString(),
-      error: {
-        code: "RUN_CANCELLED",
-        message: "The run was cancelled by request.",
-        category: "internal" as const,
-        retryable: false,
-      },
-    });
+    let cancelled: RunReport;
+    try {
+      cancelled = await this.store.update(id, {
+        status: "cancelled",
+        completedAt: new Date(this.now()).toISOString(),
+        error: {
+          code: "RUN_CANCELLED",
+          message: "The run was cancelled by request.",
+          category: "internal" as const,
+          retryable: false,
+        },
+      });
+    } catch (error) {
+      if (error instanceof OptimisticConcurrencyError) {
+        // Another writer finalized the run first; return the newest persisted
+        // report instead of failing the cancellation request.
+        const newest = await this.store.get(id);
+        if (newest) return newest;
+      }
+      throw error;
+    }
 
     // Signal the runner's AbortController if it's still active.
     this.#cancelControllers.get(id)?.abort();
@@ -379,7 +426,7 @@ export class RunService {
       const summary = summarize(steps, result.assertions, totalDurationMs);
       const passed = summary.stepsFailed === 0 && summary.assertionsFailed === 0;
       errorCode = passed ? undefined : "ASSERTION_FAILED";
-      const terminal = await this.store.update(id, {
+      const finalization = await this.finalize(id, {
         status: passed ? "passed" : "failed",
         completedAt,
         steps,
@@ -394,6 +441,14 @@ export class RunService {
           },
         }),
       });
+      if (finalization.outcome === "conflict") {
+        // A concurrent writer persisted a terminal state first; keep that
+        // newest evidence and reflect its status in our outcome counters.
+        const persistedStatus = finalization.report?.status;
+        outcome = persistedStatus === "passed" ? "passed" : persistedStatus === "cancelled" ? "cancelled" : "failed";
+        return;
+      }
+
       this.#emitStatus(terminal);
       outcome = passed ? "passed" : "failed";
     } catch (error) {
@@ -413,7 +468,7 @@ export class RunService {
       errorCode = SAFE_RUN_ERROR_CODES.has(normalizedError.code) || isStableStellarErrorCode(normalizedError.code)
         ? normalizedError.code
         : "INTERNAL_ERROR";
-      const failed = await this.store.update(id, {
+      const finalization = await this.finalize(id, {
         status: "failed",
         completedAt: new Date(now).toISOString(),
         steps,
@@ -421,6 +476,11 @@ export class RunService {
         summary: summarize(steps, assertions, Math.max(0, now - startedAt)),
         error: normalizedError,
       });
+      if (finalization.outcome === "conflict") {
+        const persistedStatus = finalization.report?.status;
+        outcome = persistedStatus === "passed" ? "passed" : persistedStatus === "cancelled" ? "cancelled" : "failed";
+        return;
+      }
       this.#emitStatus(failed);
     } finally {
       this.#cancelControllers.delete(id);
@@ -443,6 +503,26 @@ export class RunService {
         durationMs,
         ...(errorCode !== undefined && { errorCode }),
       });
+    }
+  }
+
+  /**
+   * Persist a terminal run state.  If a concurrent writer has already written
+   * a newer version, the optimistic-concurrency check rejects this stale write;
+   * we then re-read the newest persisted report and return it as a `conflict`
+   * result so the caller can keep the newest evidence instead of surfacing an
+   * opaque server error.
+   */
+  private async finalize(id: string, patch: Partial<RunReport>): Promise<RunFinalizationResult> {
+    try {
+      const report = await this.store.update(id, patch);
+      return { outcome: "persisted", report };
+    } catch (error) {
+      if (error instanceof OptimisticConcurrencyError) {
+        const newest = await this.store.get(id);
+        return { outcome: "conflict", report: newest };
+      }
+      throw error;
     }
   }
 }

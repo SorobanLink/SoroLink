@@ -27,6 +27,68 @@ const runRequestSchema = {
   },
 } as const;
 
+const readinessSchema = {
+  type: "object",
+  required: ["status", "network", "database", "services", "capacity"],
+  properties: {
+    status: { enum: ["ready", "unavailable"] },
+    network: { const: "testnet" },
+    database: { enum: ["disabled", "ready", "unavailable"] },
+    services: {
+      type: "object",
+      required: ["horizon", "database"],
+      properties: {
+        horizon: { enum: ["ready", "unavailable"] },
+        database: { enum: ["disabled", "ready", "unavailable"] },
+      },
+    },
+    /**
+     * Effective run-capacity limits (issue #255). Exposes only the configured
+     * concurrency limit and the number of currently active runs so operators
+     * can tell whether configured concurrency is constraining accepted work.
+     * No internal configuration keys, credentials, or other sensitive values
+     * are included.
+     */
+    capacity: {
+      type: "object",
+      required: ["configuredMaxActiveRuns", "activeRuns"],
+      properties: {
+        configuredMaxActiveRuns: {
+          type: "integer",
+          minimum: 1,
+          description: "Configured maximum number of concurrently active runs.",
+        },
+        activeRuns: {
+          type: "integer",
+          minimum: 0,
+          description: "Number of runs currently active (requested, validating, or running).",
+        },
+      },
+    },
+  },
+} as const;
+
+const catalogueFingerprintSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["fingerprint", "catalogueVersion", "scenarioCount"],
+  properties: {
+    fingerprint: {
+      type: "string",
+      description: "Deterministic fingerprint of the active published catalogue, computed with the same canonicalization used for scenario ETags and content hashes. Changes whenever any published definition changes.",
+    },
+    catalogueVersion: {
+      type: "string",
+      description: "Opaque catalogue version metadata identifying the active published catalogue snapshot.",
+    },
+    scenarioCount: {
+      type: "integer",
+      minimum: 0,
+      description: "Number of published scenarios included in the fingerprint.",
+    },
+  },
+} as const;
+
 export function openApiDocument() {
   return {
     openapi: "3.1.0",
@@ -35,7 +97,20 @@ export function openApiDocument() {
     paths: {
       "/health": { get: { operationId: "getHealth", responses: { "200": { description: "Healthy", content: { "application/json": { schema: { type: "object", required: ["status", "network"], properties: { status: { const: "ok" }, network: { const: "testnet" } } } } } } } } },
       "/metrics": { get: { operationId: "getMetrics", description: "Optional Prometheus text-format process metrics, available only when METRICS_ENABLED=true.", responses: { "200": { description: "Prometheus metrics", content: { "text/plain": { schema: { type: "string" } } } }, "404": { description: "Metrics are disabled" } } } },
-      "/ready": { get: { operationId: "getReadiness", description: "Readiness probe. Performs GET /fee_stats against Horizon and, in persistence mode, SELECT 1 against the database. Use /health for liveness.", responses: { "200": { description: "Ready", content: { "application/json": { schema: { type: "object", required: ["status", "network", "database", "services"], properties: { status: { const: "ready" }, network: { const: "testnet" }, database: { enum: ["disabled", "ready"] }, services: { type: "object", required: ["horizon", "database"], properties: { horizon: { enum: ["ready", "unavailable"] }, database: { enum: ["disabled", "ready", "unavailable"] } } } } } } } }, "503": { description: "Horizon or database unavailable", content: { "application/json": { schema: { type: "object", required: ["status", "network", "database", "services"], properties: { status: { const: "unavailable" }, network: { const: "testnet" }, database: { enum: ["disabled", "ready", "unavailable"] }, services: { type: "object", required: ["horizon", "database"], properties: { horizon: { enum: ["ready", "unavailable"] }, database: { enum: ["disabled", "ready", "unavailable"] } } } } } } } } } } },
+      "/ready": {
+        get: {
+          operationId: "getReadiness",
+          description: [
+            "Readiness probe. Performs GET /fee_stats against Horizon and, in persistence mode, SELECT 1 against the database. Use /health for liveness.",
+            "The `capacity` detail exposes the configured maximum number of concurrently active runs and the current active-run count (issue #255).",
+            "It contains no internal configuration keys or sensitive values, and remains available when metrics are disabled.",
+          ].join(" "),
+          responses: {
+            "200": { description: "Ready", content: { "application/json": { schema: readinessSchema } } },
+            "503": { description: "Horizon or database unavailable", content: { "application/json": { schema: readinessSchema } } },
+          },
+        },
+      },
       "/api/v1/scenarios": {
         get: {
           operationId: "listScenarios",
@@ -50,6 +125,23 @@ export function openApiDocument() {
               },
             },
             "304": { description: "Catalogue unchanged — client's cached copy is still current." },
+          },
+        },
+      },
+      "/api/v1/scenarios/fingerprint": {
+        get: {
+          operationId: "getCatalogueFingerprint",
+          summary: "Published catalogue fingerprint",
+          description: [
+            "Returns a lightweight deterministic fingerprint and catalogue version metadata for the active published catalogue (issue #254).",
+            "The fingerprint uses the same canonicalization as scenario ETags and content hashes, so ordering of catalogue entries is stable and any definition change changes the fingerprint.",
+            "No scenario definitions are returned; use GET /api/v1/scenarios or GET /api/v1/scenarios/{scenarioId} for definitions.",
+          ].join(" "),
+          responses: {
+            "200": {
+              description: "Catalogue fingerprint and version metadata",
+              content: { "application/json": { schema: catalogueFingerprintSchema } },
+            },
           },
         },
       },
@@ -234,6 +326,39 @@ export function openApiDocument() {
           },
         },
       },
+      "/api/v1/runs/{runId}/finalize": {
+        post: {
+          operationId: "finalizeRun",
+          summary: "Finalize a run report",
+          description: [
+            "Persists a terminal run report using optimistic concurrency control (issue #252).",
+            "When a concurrent writer has already advanced the run's persisted version, the stale write is rejected with 409 RUN_FINALIZATION_CONFLICT.",
+            "The newest persisted evidence is preserved and is never overwritten with stale state; the response body carries the current persisted RunReport so the caller can reconcile and read the authoritative report.",
+            "Optimistic concurrency checks are never bypassed.",
+          ].join(" "),
+          parameters: [{ name: "runId", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+          requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/RunReport" } } } },
+          responses: {
+            "200": { description: "Run report finalized and persisted", content: { "application/json": { schema: { $ref: "#/components/schemas/RunReport" } } } },
+            "404": { description: "RUN_NOT_FOUND — run does not exist", ...apiErrorContent },
+            "409": {
+              description: "RUN_FINALIZATION_CONFLICT — a concurrent writer advanced the run version; the newest persisted report is preserved and returned in the response body.",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["error", "current"],
+                    properties: {
+                      error: { $ref: "#/components/schemas/ApiErrorEnvelope/properties/error" },
+                      current: { $ref: "#/components/schemas/RunReport" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       "/api/v1/runs/{runId}/events": {
         get: {
           operationId: "streamRunEvents",
@@ -283,6 +408,8 @@ export function openApiDocument() {
             contentHash: { type: "string" },
           },
         },
+        CatalogueFingerprint: catalogueFingerprintSchema,
+        Readiness: readinessSchema,
         CataloguedRunRequest: runRequestSchema,
         RunReport: runReportSchemaV1,
         RunExportItem: {

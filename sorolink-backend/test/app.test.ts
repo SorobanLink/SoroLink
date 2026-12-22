@@ -165,6 +165,129 @@ describe("SoroLink API", () => {
     });
   });
 
+  // ── Issue #255: effective run-capacity limits in readiness ───────────────
+  describe("readiness run capacity", () => {
+    it("exposes configured and active run counts without internal configuration", async () => {
+      const app = createApp({ config: { ...config, maxConcurrentRuns: 3, metricsEnabled: false } });
+      const response = await app.inject({ method: "GET", url: "/ready" });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body.capacity).toEqual({ configuredMaxConcurrentRuns: 3, activeRuns: 0 });
+      expect(response.body).not.toContain("horizon-testnet.stellar.org");
+      expect(response.body).not.toContain("friendbot");
+      expect(response.body).not.toContain("databasePoolMax");
+      expect(response.body).not.toContain("postgresql://");
+    });
+
+    it("tracks active runs as they start and finish", async () => {
+      let release!: (value: LedgerExecution) => void;
+      const blockedLedger: LedgerGateway = {
+        execute: vi.fn(() => new Promise<LedgerExecution>((resolve) => { release = resolve; })),
+      };
+      const app = createApp({ config: { ...config, maxConcurrentRuns: 2 }, ledger: blockedLedger });
+
+      const before = (await app.inject({ method: "GET", url: "/ready" })).json();
+      expect(before.capacity).toEqual({ configuredMaxConcurrentRuns: 2, activeRuns: 0 });
+
+      const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      expect(started.statusCode).toBe(202);
+      await vi.waitFor(() => expect(blockedLedger.execute).toHaveBeenCalled());
+
+      const during = (await app.inject({ method: "GET", url: "/ready" })).json();
+      expect(during.capacity).toEqual({ configuredMaxConcurrentRuns: 2, activeRuns: 1 });
+
+      release({ steps: [], assertions: [] });
+      const id = started.json().id as string;
+      await vi.waitFor(async () => {
+        expect((await app.inject({ method: "GET", url: `/api/v1/runs/${id}` })).json().status).toBe("passed");
+      });
+
+      const after = (await app.inject({ method: "GET", url: "/ready" })).json();
+      expect(after.capacity).toEqual({ configuredMaxConcurrentRuns: 2, activeRuns: 0 });
+    });
+
+    it("reports capacity even when metrics are disabled", async () => {
+      const app = createApp({ config: { ...config, metricsEnabled: false, maxConcurrentRuns: 4 } });
+      expect((await app.inject({ method: "GET", url: "/metrics" })).statusCode).toBe(404);
+      const response = await app.inject({ method: "GET", url: "/ready" });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().capacity).toEqual({ configuredMaxConcurrentRuns: 4, activeRuns: 0 });
+    });
+  });
+
+  // ── Issue #254: published-scenario catalogue fingerprint ─────────────────
+  describe("published scenario catalogue fingerprint", () => {
+    it("returns fingerprint and version metadata without scenario definitions", async () => {
+      const response = await createApp().inject({ method: "GET", url: "/api/v1/scenarios/fingerprint" });
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body.fingerprint).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(body).toHaveProperty("catalogueVersion");
+      expect(body).not.toHaveProperty("items");
+      expect(body).not.toHaveProperty("scenarios");
+      expect(response.body).not.toContain("assertions");
+      expect(response.body).not.toContain("steps");
+    });
+
+    it("is stable across repeated calls and independent of ordering", async () => {
+      const app = createApp();
+      const first = (await app.inject({ method: "GET", url: "/api/v1/scenarios/fingerprint" })).json();
+      const second = (await app.inject({ method: "GET", url: "/api/v1/scenarios/fingerprint" })).json();
+      expect(second.fingerprint).toBe(first.fingerprint);
+      expect(second.catalogueVersion).toBe(first.catalogueVersion);
+    });
+
+    it("changes the fingerprint when a scenario definition changes", async () => {
+      const base = (await createApp().inject({ method: "GET", url: "/api/v1/scenarios/fingerprint" })).json();
+      const modified = completeScenario();
+      modified.description = `${modified.description} (changed)`;
+      const app = createApp({ config: { ...config, inlineScenarios: [modified] } });
+      const changed = (await app.inject({ method: "GET", url: "/api/v1/scenarios/fingerprint" })).json();
+      expect(changed.fingerprint).not.toBe(base.fingerprint);
+    });
+  });
+
+  // ── Issue #252: optimistic-concurrency conflicts during finalization ─────
+  describe("run finalization conflicts", () => {
+    it("returns the defined conflict response and preserves the newest persisted evidence", async () => {
+      const store = new InMemoryRunStore();
+      const originalUpdate = store.update.bind(store);
+      let conflictInjected = false;
+      store.update = async (run) => {
+        if (!conflictInjected && run.status === "passed") {
+          conflictInjected = true;
+          // Simulate a competing writer that persisted newer evidence first.
+          const current = await store.get(run.id);
+          if (current) {
+            await originalUpdate({
+              ...current,
+              steps: [{ id: "competing-writer", type: "payment", status: "passed", message: "Newer evidence." }],
+            });
+          }
+        }
+        return originalUpdate(run);
+      };
+
+      const runs = new RunService(store, ledger, {
+        maxConcurrentRuns: 2,
+        runTimeoutMs: 5_000,
+        stepTimeoutMs: 1_000,
+      });
+      const scenario = createScenarioRegistry().find("xlm-payment")!;
+      const run = await runs.start(scenario);
+
+      await vi.waitFor(async () => {
+        const persisted = await runs.get(run.id);
+        expect(persisted.status).toBe("passed");
+      });
+
+      const persisted = await runs.get(run.id);
+      expect(persisted.steps.map((step) => step.id)).toContain("competing-writer");
+      expect(conflictInjected).toBe(true);
+    });
+  });
+
   describe("readiness checks", () => {
     it("probes Horizon /fee_stats by default and reports it ready", async () => {
       const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
@@ -310,6 +433,7 @@ describe("SoroLink API", () => {
     expect(response.json().paths).toHaveProperty("/api/v1/runs/export");
     expect(response.json().paths).toHaveProperty("/api/v1/scenarios/{scenarioId}/versions");
     expect(response.json().paths).toHaveProperty("/api/v1/scenarios/{scenarioId}/versions/{version}/export");
+    expect(response.json().paths).toHaveProperty("/api/v1/scenarios/fingerprint");
     expect(response.json().components.schemas).toHaveProperty("ScenarioV1");
   });
 

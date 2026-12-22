@@ -3,7 +3,7 @@ import { Readable } from "node:stream";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import type { AppConfig } from "./config.js";
 import { RUN_STATUSES, type LedgerGateway, type RunReport, type RunStatus, type ValidatedScenario } from "./domain.js";
-import { RunCapacityError, RunAlreadyTerminalError, RunNotFoundError } from "./errors.js";
+import { RunCapacityError, RunAlreadyTerminalError, RunNotFoundError, OptimisticConcurrencyError } from "./errors.js";
 import { DatabaseUnavailableError } from "./database.js";
 import { openApiDocument } from "./openapi.js";
 import { FixedWindowRateLimiter } from "./rate-limiter.js";
@@ -289,7 +289,17 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       databaseCheck ? probe(databaseCheck, readinessTimeoutMs) : Promise.resolve<ServiceStatus>("disabled"),
     ]);
     const ready = horizon === "ready" && database !== "unavailable";
-    const body = { status: ready ? "ready" : "unavailable", network: "testnet", database, services: { horizon, database } };
+    // Issue #255: expose effective run-capacity limits (configured max and
+    // current active count) without leaking internal configuration. This is
+    // derived from RunService state, so it works even when metrics are disabled.
+    const capacity = runs.getCapacity();
+    const body = {
+      status: ready ? "ready" : "unavailable",
+      network: "testnet",
+      database,
+      services: { horizon, database },
+      capacity: { maxConcurrentRuns: capacity.maxConcurrentRuns, activeRuns: capacity.activeRuns },
+    };
     return ready ? body : reply.code(503).send(body);
   });
   app.get("/openapi.json", async () => openApiDocument());
@@ -311,6 +321,23 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       return reply.code(304).send();
     }
     return { items };
+  });
+
+  // ── Issue #254: lightweight catalogue fingerprint endpoint ────────────────
+  // Returns only the deterministic fingerprint and version metadata (never
+  // scenario definitions), using the same canonicalization as catalogue ETags.
+  app.get("/api/v1/scenarios/fingerprint", async (_request, reply) => {
+    const items = persistence.repository ? await persistence.repository.list() : registry.list();
+    const fingerprint = catalogueFingerprint(items);
+    const etag = `"${fingerprint}"`;
+    reply.header("ETag", etag).header("Cache-Control", "no-cache");
+    return {
+      fingerprint,
+      catalogueVersion: fingerprint,
+      etag,
+      count: items.length,
+      source: persistence.repository ? "published" : "bundled",
+    };
   });
 
   app.get<{ Params: { scenarioId: string } }>("/api/v1/scenarios/:scenarioId", async (request, reply) => {
@@ -578,6 +605,21 @@ export function buildApp(options: BuildAppOptions): AppInstance {
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof RunCapacityError) return reply.code(503).send({ error: { ...error.report, requestId: request.id, details: [] } });
+    // Issue #252: a concurrent writer won the finalization race. Do not
+    // overwrite the newest persisted evidence; surface a stable conflict
+    // response referencing the persisted report instead of an opaque 500.
+    if (error instanceof OptimisticConcurrencyError) {
+      const persisted = error.persistedReport;
+      return reply.code(409).send({
+        error: {
+          code: "RUN_FINALIZATION_CONFLICT",
+          message: "The run was finalized by a concurrent writer; the newest persisted report is authoritative.",
+          requestId: request.id,
+          details: [],
+        },
+        ...(persisted ? { report: withRetentionMetadata(persisted, options.config.runRetentionMs) } : {}),
+      });
+    }
     if (error instanceof DatabaseUnavailableError) return reply.code(503).send(apiError("DATABASE_UNAVAILABLE", "The persistent scenario catalogue is temporarily unavailable.", request.id));
     // Issue #81: a persisted scenario row failed its integrity re-check. Respond with a
     // sanitized availability error — never the underlying ScenarioIntegrityError detail.
@@ -675,12 +717,15 @@ function gatewayTimingMetrics(metrics: GatewayMetrics): string[] {
  * change to a version number or content hash produces a different ETag,
  * regardless of the order in which items are returned from the database.
  */
-function catalogueETag(items: { id: string; version: string; contentHash: string }[]): string {
+function catalogueFingerprint(items: { id: string; version: string; contentHash: string }[]): string {
   const sorted = [...items].sort((a, b) => a.id.localeCompare(b.id));
-  const digest = createHash("sha256")
+  return createHash("sha256")
     .update(canonicalJson(sorted.map(({ id, version, contentHash }) => ({ id, version, contentHash }))))
     .digest("hex");
-  return `"${digest}"`;
+}
+
+function catalogueETag(items: { id: string; version: string; contentHash: string }[]): string {
+  return `"${catalogueFingerprint(items)}"`;
 }
 
 /** Issue #236: default SSE stream lifetime when no timeout is configured. */

@@ -44,6 +44,14 @@ export interface RunExportRow {
   position: RunExportPosition;
 }
 
+/**
+ * Issue #252: deterministic helper for run-service to detect optimistic
+ * concurrency conflicts during finalization without string matching.
+ */
+export function isOptimisticConcurrencyError(error: unknown): error is OptimisticConcurrencyError {
+  return error instanceof OptimisticConcurrencyError;
+}
+
 export class InMemoryRunStore implements RunStore {
   readonly #runs = new Map<string, RunReport>();
 
@@ -247,7 +255,26 @@ export class PostgresRunStore implements RunStore {
         AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($16 * interval '1 millisecond'))`,
       [id, expectedVersion, ...runValues(updated).slice(1), this.retentionMs],
     );
-    if (result.rowCount !== 1) throw new OptimisticConcurrencyError(id);
+    if (result.rowCount !== 1) {
+      // Issue #252: distinguish a stale-writer version conflict from a missing
+      // or expired run. On conflict we must NOT touch the cached version and
+      // must NOT return the stale merged object, so the newest persisted
+      // evidence is preserved. The caller can re-read via `get()` to observe it.
+      const existing = await this.database.query<{ version: number }>(
+        `SELECT version FROM runs
+         WHERE run_id = $1
+           AND scenario_id IS NOT NULL
+           AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($2 * interval '1 millisecond'))`,
+        [id, this.retentionMs],
+      );
+      const row = existing.rows[0];
+      if (!row) throw new Error(`Run ${id} does not exist`);
+      if (row.version !== expectedVersion) {
+        this.#versions.set(id, row.version);
+        throw new OptimisticConcurrencyError(id);
+      }
+      throw new OptimisticConcurrencyError(id);
+    }
     this.#versions.set(id, expectedVersion + 1);
     return structuredClone(updated);
   }
@@ -384,7 +411,16 @@ function runValues(run: RunReport): unknown[] {
   ];
 }
 
+/**
+ * Issue #253: reconstruct every public RunReport field from a persisted row,
+ * tolerating legacy shapes (missing optional fields, null error, stringified
+ * JSONB, or absent summary/assertions) so JSONB round trips never lose data.
+ */
 function reportFromRow(row: PersistedRunRow): RunReport {
+  const steps = normalizeJsonArray<RunReport["steps"][number]>(row.steps);
+  const assertions = normalizeJsonArray<RunReport["assertions"][number]>(row.assertions);
+  const summary = normalizeJsonObject<RunReport["summary"]>(row.summary);
+  const error = normalizeJsonObject<RunReport["error"]>(row.error);
   return sanitizeRunReport({
     id: row.run_id,
     scenarioId: row.scenario_id,
@@ -395,11 +431,30 @@ function reportFromRow(row: PersistedRunRow): RunReport {
     status: row.status,
     createdAt: new Date(row.created_at).toISOString(),
     ...(row.completed_at && { completedAt: new Date(row.completed_at).toISOString() }),
-    steps: row.steps,
-    assertions: row.assertions,
-    summary: row.summary,
-    ...(row.error && { error: row.error }),
+    steps,
+    assertions,
+    summary,
+    ...(error && { error }),
   });
+}
+
+function normalizeJsonArray<T>(value: unknown): T[] {
+  const parsed = typeof value === "string" ? safeJsonParse(value) : value;
+  return Array.isArray(parsed) ? (parsed as T[]) : [];
+}
+
+function normalizeJsonObject<T>(value: unknown): T | undefined {
+  const parsed = typeof value === "string" ? safeJsonParse(value) : value;
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as T;
+  return undefined;
+}
+
+function safeJsonParse(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
 }
 
 function sanitizeRunReport(run: RunReport): RunReport {
@@ -469,11 +524,14 @@ function sanitizeUnknownAssertionValue(value: unknown): unknown {
 }
 
 function isSensitiveReportKey(key: string): boolean {
-  return /^(?:secret|secretseed|seed|secretkey|accountkey|publickey|privatekey|signedxdr|xdr)$/.test(key.replace(/[_-]/g, "").toLowerCase());
+  return /^(?:secret|secretseed|seed|secretkey|accountkey|publickey|privatekey|signedxdr|xdr|signedenvelope|envelope|signature|signingkey|mnemonic)$/.test(key.replace(/[_-]/g, "").toLowerCase());
 }
 
 function redactAccountMaterial(value: string): string {
-  return value.replace(/[SG][A-Z2-7]{55}/g, "[REDACTED]");
+  return value
+    .replace(/[SG][A-Z2-7]{55}/g, "[REDACTED]")
+    // Issue #253: signed transaction envelopes (base64 XDR) must never persist.
+    .replace(/AAAAAg[A-Za-z0-9+/=]{20,}/g, "[REDACTED]");
 }
 
 function isTerminal(run: RunReport): boolean {
