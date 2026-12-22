@@ -38,3 +38,9 @@ scenario tests against the deployed contract.
   for contributors building contract test scenarios. It is built and tested by
   CI (`cargo build --target wasm32-unknown-unknown --release` and `cargo test`)
   but is **not** deployed to Testnet by CI.
+
+Related designs:
+
+- [Soroban contract testing proposal](./PROPOSAL.md)
+- [WASM artifact handling](./WASM_ARTIFACTS.md)
+- [`contractState` assertion](./CONTRACT_STATE_ASSERTION.md)

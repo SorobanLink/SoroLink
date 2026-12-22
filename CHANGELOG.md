@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `status` filter for run-history exports
 - Resumable run-history exports with signed, expiring cursors (`includeCursor`, `cursor`, `EXPORT_CURSOR_SECRET`)
 - `TRUSTED_PROXIES` setting for rate limiting by client address behind a reverse proxy
+- Dashboard shows only the latest version of each scenario by default, with a "Show all versions" toggle
+- Dashboard shows a live elapsed time counter while a run is in progress
+- Design documents for Soroban WASM artifact handling and the `contractState` assertion
 
 ### Security
 - CSV run exports neutralize text cells that spreadsheets could evaluate as formulas

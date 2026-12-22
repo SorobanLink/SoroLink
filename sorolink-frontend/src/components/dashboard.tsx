@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import { ApiError, RateLimitError, downloadReport, getRun, getScenario, listRunHistory, listScenarios, startRun, type JsonValue, type RunHistoryPage, type RunReport, type ScenarioDetail, type ScenarioSummary, type StepResult } from "@/lib/api";
+import { ApiError, ERROR_CATEGORY_LABELS, MAX_REPORT_FILE_BYTES, RateLimitError, cancelRun, compareReports, downloadReport, getRetryabilityLabel, getRun, getScenario, listRunHistory, listScenarios, parseReportJson, sanitizeErrorMessage, startRun, type JsonValue, type RunHistoryPage, type RunReport, type ScenarioDetail, type ScenarioSummary, type StepResult } from "@/lib/api";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { clearLocalPreferences } from "@/lib/theme";
 
@@ -172,19 +172,48 @@ export function searchScenario(scenario: ScenarioSummary, query: string): boolea
   );
 }
 
+/** Compare MAJOR.MINOR.PATCH versions numerically, so 1.10.0 sorts after 1.9.0 (#146). */
+export function compareVersions(a: string, b: string): number {
+  const left = a.split(".").map(Number);
+  const right = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    const diff = (left[i] ?? 0) - (right[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** Index the highest version of each scenario ID (#146). */
+export function latestScenariosById(list: ScenarioSummary[]): Map<string, ScenarioSummary> {
+  const latest = new Map<string, ScenarioSummary>();
+  for (const scenario of list) {
+    const current = latest.get(scenario.id);
+    if (!current || compareVersions(scenario.version, current.version) > 0) latest.set(scenario.id, scenario);
+  }
+  return latest;
+}
+
+/** Name of the scenario version a run executed, falling back to any version of that scenario (#146). */
+function runScenarioName(scenarios: ScenarioSummary[], run: RunReport): string {
+  const versions = scenarios.filter((s) => s.id === run.scenarioId);
+  return (versions.find((s) => s.version === run.scenarioVersion) ?? versions[0])?.name ?? run.scenarioId;
+}
+
 export function sortScenarios(list: ScenarioSummary[], order: SortOrder): ScenarioSummary[] {
   const sorted = [...list];
+  // Versions of the same scenario are listed newest first (#146)
+  const byId = (a: ScenarioSummary, b: ScenarioSummary) => a.id.localeCompare(b.id) || compareVersions(b.version, a.version);
   sorted.sort((a, b) => {
     if (order === "name-asc") {
       const cmp = a.name.localeCompare(b.name);
-      return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+      return cmp !== 0 ? cmp : byId(a, b);
     }
     if (order === "name-desc") {
       const cmp = b.name.localeCompare(a.name);
-      return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+      return cmp !== 0 ? cmp : byId(a, b);
     }
     // id-asc
-    return a.id.localeCompare(b.id);
+    return byId(a, b);
   });
   return sorted;
 }
@@ -244,6 +273,9 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
   // #6 — Session-scoped recent runs (in memory only; cleared on reload)
   const [recentRuns, setRecentRuns] = useState<RunReport[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
+  // #146 — Version of the selected scenario; null means its latest version
+  const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
+  const [showAllVersions, setShowAllVersions] = useState(false);
   const [run, setRun] = useState<RunReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -302,6 +334,9 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
     const timer = setTimeout(() => setToast(null), TOAST_DURATION_MS);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  // #26 — Opt-in browser notifications on run completion
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
 
   // Search state — preserved while a run is in progress (#29)
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -549,6 +584,7 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
         if (!active) return;
         setRun(restored);
         setSelectedId(restored.scenarioId);
+        setSelectedVersion(null);
       })
       .catch((reason: unknown) => {
         if (!active) return;
@@ -632,7 +668,7 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
       lastAnnouncedRef.current = "";
     }
 
-    const scenarioName = scenarios.find((s) => s.id === run.scenarioId)?.name ?? run.scenarioId;
+    const scenarioName = runScenarioName(scenarios, run);
     const parts: string[] = [];
     const statusChanged = currentStatus !== prev;
 
@@ -730,6 +766,7 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
     setViewMode("report");
     setRun(entry);
     setSelectedId(entry.scenarioId);
+    setSelectedVersion(null);
   }
 
   // #25 — Update browser tab title to reflect active run status
@@ -778,23 +815,37 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
     return loadScenarios();
   }, [loadScenarios]);
 
-  // Apply filter, search, and sort (#29, #30)
+  const latestScenarios = useMemo(() => latestScenariosById(scenarios), [scenarios]);
+  const isSelected = useCallback(
+    (s: ScenarioSummary) =>
+      s.id === selectedId && s.version === (selectedVersion ?? latestScenarios.get(s.id)?.version),
+    [selectedId, selectedVersion, latestScenarios],
+  );
+
+  // Apply version visibility, filter, search, and sort (#29, #30, #146)
   const filteredScenarios = useMemo(() => {
     const filtered = scenarios.filter(
-      (s) => filterScenario(s, filter) && searchScenario(s, searchQuery),
+      (s) =>
+        (showAllVersions || latestScenarios.get(s.id) === s) &&
+        filterScenario(s, filter) &&
+        searchScenario(s, searchQuery),
     );
     return sortScenarios(filtered, sortOrder);
-  }, [scenarios, filter, searchQuery, sortOrder]);
+  }, [scenarios, latestScenarios, showAllVersions, filter, searchQuery, sortOrder]);
 
   useEffect(() => {
     if (filteredScenarios.length > 0) {
-      if (!filteredScenarios.some((s) => s.id === selectedId)) {
-        setSelectedId(filteredScenarios[0].id);
+      if (!filteredScenarios.some(isSelected)) {
+        // Prefer another visible version of the same scenario (#146)
+        const next = filteredScenarios.find((s) => s.id === selectedId) ?? filteredScenarios[0];
+        setSelectedId(next.id);
+        setSelectedVersion(next.version);
       }
     } else {
       setSelectedId("");
+      setSelectedVersion(null);
     }
-  }, [filteredScenarios, selectedId]);
+  }, [filteredScenarios, selectedId, isSelected]);
 
   useEffect(() => {
     if (!run || isOffline || isBrowserOffline || !navigator.onLine || terminalStatuses.has(run.status)) return;
@@ -893,11 +944,17 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
     };
   }, [run, isOffline, isBrowserOffline, consecutiveFailures]);
 
-  const selected = useMemo(() => scenarios.find((scenario) => scenario.id === selectedId), [scenarios, selectedId]);
+  const selected = useMemo(() => scenarios.find(isSelected), [scenarios, isSelected]);
 
   async function handleRun(scenarioIdOverride?: unknown) {
     const targetScenarioId = typeof scenarioIdOverride === "string" ? scenarioIdOverride : selectedId;
     if (!targetScenarioId) return;
+    // #146 — The backend runs the latest version unless told otherwise, so an
+    // older version has to be requested explicitly.
+    const targetVersion = typeof scenarioIdOverride === "string" ? run?.scenarioVersion : selected?.version;
+    const olderVersion = scenarios.find(
+      (s) => s.id === targetScenarioId && s.version === targetVersion && latestScenarios.get(s.id)?.version !== s.version,
+    )?.version;
     setIsOffline(false);
     setImportError(null);
     setViewMode("report");
@@ -909,7 +966,9 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
     setRun(null);
     try {
       const key = crypto.randomUUID();
-      const newRun = await startRun(targetScenarioId, key);
+      const newRun = await (olderVersion
+        ? startRun(targetScenarioId, key, olderVersion)
+        : startRun(targetScenarioId, key));
       setRun(newRun);
       setRunIdempotencyKey(crypto.randomUUID());
       const newParams = new URLSearchParams(searchParams?.toString() ?? "");
@@ -1155,6 +1214,16 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
               <ChevronIcon />
             </div>
           </div>
+
+          {/* #146 — Older scenario versions are hidden by default */}
+          <button
+            type="button"
+            className={`filter-pill ${showAllVersions ? "active" : ""}`}
+            aria-pressed={showAllVersions}
+            onClick={() => setShowAllVersions((prev) => !prev)}
+          >
+            Show all versions
+          </button>
         </div>
 
         {error && <div className="error-banner" role="alert"><WarningIcon /><div><strong>Couldn&apos;t complete the request</strong><span>{error}</span></div></div>}
@@ -1219,10 +1288,10 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
               // button's click bubbles to) is a pointer convenience only.
               // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions
               <div
-                className={`scenario-card ${selectedId === scenario.id ? "selected" : ""}`}
-                key={scenario.id}
-                id={`scenario-card-${scenario.id}`}
-                onClick={() => setSelectedId(scenario.id)}
+                className={`scenario-card ${isSelected(scenario) ? "selected" : ""}`}
+                key={`${scenario.id}@${scenario.version}`}
+                id={latestScenarios.get(scenario.id) === scenario ? `scenario-card-${scenario.id}` : `scenario-card-${scenario.id}-v${scenario.version}`}
+                onClick={() => { setSelectedId(scenario.id); setSelectedVersion(scenario.version); }}
               >
                 <span className="card-index" aria-hidden="true">0{index + 1}</span>
                 <ScenarioIcon kind={scenario.id} />
@@ -1259,15 +1328,18 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
                 >
                   ★
                 </button>
-                <button
-                  type="button"
-                  className="preview-btn"
-                  aria-label={`Preview definition for ${scenario.name}`}
-                  aria-expanded={previewId === scenario.id}
-                  onClick={(e) => { e.stopPropagation(); setPreviewId(previewId === scenario.id ? null : scenario.id); }}
-                >
-                  {previewId === scenario.id ? "Close" : "Details"}
-                </button>
+                {/* The detail endpoint only serves the latest definition (#146) */}
+                {latestScenarios.get(scenario.id) === scenario && (
+                  <button
+                    type="button"
+                    className="preview-btn"
+                    aria-label={`Preview definition for ${scenario.name}`}
+                    aria-expanded={previewId === scenario.id}
+                    onClick={(e) => { e.stopPropagation(); setPreviewId(previewId === scenario.id ? null : scenario.id); }}
+                  >
+                    {previewId === scenario.id ? "Close" : "Details"}
+                  </button>
+                )}
               </div>
             ))
           )}
@@ -1277,7 +1349,7 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
         {previewId && (
           <div className="preview-panel" role="dialog" aria-label="Scenario definition preview" aria-modal="false">
             <div className="preview-header">
-              <strong>{scenarios.find((s) => s.id === previewId)?.name ?? previewId}</strong>
+              <strong>{latestScenarios.get(previewId)?.name ?? previewId}</strong>
               <button
                 type="button"
                 className="preview-close"
@@ -1484,7 +1556,7 @@ export function Dashboard({ recentRunsLimit = DEFAULT_RECENT_RUNS_LIMIT }: { rec
           <RunView
             run={run}
             reportFilter={reportFilter}
-            scenarioName={scenarios.find((scenario) => scenario.id === run.scenarioId)?.name ?? run.scenarioId}
+            scenarioName={runScenarioName(scenarios, run)}
             onCancelled={setRun}
           />
         )}
@@ -1591,7 +1663,7 @@ function RecentRunsPanel({
         <ul className="recent-runs__list">
           {runs.map((entry) => {
             const completedIso = entry.completedAt ?? entry.createdAt;
-            const scenarioName = scenarios.find((s) => s.id === entry.scenarioId)?.name ?? entry.scenarioId;
+            const scenarioName = runScenarioName(scenarios, entry);
             const isActive = entry.id === activeRunId;
             return (
               <li key={entry.id}>
@@ -1648,6 +1720,7 @@ function RunView({ run, reportFilter, scenarioName, onCancelled }: { run: RunRep
 
   useEffect(() => {
     if (isTerminal) return;
+    setNow(Date.now());
     const interval = setInterval(() => {
       setNow(Date.now());
     }, 1000);
@@ -1763,7 +1836,7 @@ function RunView({ run, reportFilter, scenarioName, onCancelled }: { run: RunRep
           <>
             <div className="running-row">
               <span className="spinner" />
-              <div><strong>{titleCase(run.status)}</strong><span>SoroLink is executing this flow on Stellar Testnet.</span></div>
+              <div><strong data-testid="run-progress">{run.status === "running" ? `Running… ${formatElapsed(run.createdAt, now)}` : titleCase(run.status)}</strong><span>SoroLink is executing this flow on Stellar Testnet.</span></div>
               <button type="button" className="run-button run-button--secondary cancel-run-button" disabled={cancelling} onClick={handleCancel}>
                 {cancelling ? "Cancelling…" : "Cancel"}
               </button>

@@ -137,6 +137,9 @@ function names, argument types, and return types. Releases should be immutable
 and traceable to reviewed source. Reports should record the artifact
 identifier, version, and digest, but not duplicate the WASM binary.
 
+See the [WASM artifact handling design](./WASM_ARTIFACTS.md) for the approaches
+compared and the recommended reference format.
+
 ## Soroban-Specific Assertions
 
 The existing balance, account, and transaction assertions remain useful for
@@ -153,6 +156,8 @@ Consider these bounded assertion types:
 - `contractStateEquals`: performs a read-only query for a supported state key
   and compares its typed value. Limit keys and values; do not expose arbitrary
   RPC queries.
+  The [`contractState` design](./CONTRACT_STATE_ASSERTION.md) supersedes this
+  sketch.
 
 Assertions must distinguish a false/absent result from a failed RPC request,
 simulation, or authorization check. Operational errors should fail the run
