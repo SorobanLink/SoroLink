@@ -39,10 +39,12 @@ export function prepare(operation: Operation, workload: Workload, capacity: numb
     const key = workload === "eviction-heavy" ? "new-key" : `key-${target}`;
     let result: ReturnType<FixedWindowRateLimiter["consume"]>;
     return { size, expired, execute: () => { result = limiter.consume(key, 100); }, verify: () => {
-      assert.equal(result.allowed, true);
-      assert.equal(result.remaining, workload === "eviction-heavy" ? 99 : 98);
+      // At key capacity the limiter fails closed: the new key is denied and no bucket is evicted.
+      const denied = workload === "eviction-heavy" && !small;
+      assert.equal(result.allowed, !denied);
+      assert.equal(result.remaining, denied ? 0 : workload === "eviction-heavy" ? 99 : 98);
       if (expired > 0) assert.equal(limiter.consume("key-0", 100).remaining, 99);
-      if (workload === "eviction-heavy" && !small) assert.equal(limiter.consume("key-0", 100).remaining, 99);
+      if (denied) assert.equal(limiter.consume("key-0", 100).remaining, 98);
     } };
   }
   const store = new InMemoryRunStore(capacity, windowMs, () => now);

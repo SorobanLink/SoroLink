@@ -44,3 +44,9 @@ Related designs:
 - [Soroban contract testing proposal](./PROPOSAL.md)
 - [WASM artifact handling](./WASM_ARTIFACTS.md)
 - [`contractState` assertion](./CONTRACT_STATE_ASSERTION.md)
+
+Detailed designs, all awaiting maintainer review:
+
+- [Token contract invocation](./TOKEN_INVOCATION_DESIGN.md)
+- [`eventEmitted` assertion](./EVENT_ASSERTION_DESIGN.md)
+- [`deployContract` step](./DEPLOY_CONTRACT_DESIGN.md)
