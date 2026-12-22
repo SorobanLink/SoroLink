@@ -1095,6 +1095,237 @@ describe("SoroLink API", () => {
     });
   });
 
+  // ── Issue #230: filter run history by terminal status ────────────────────
+  describe("run history status filtering", () => {
+    const filterConfig: AppConfig = { ...config, maxConcurrentRuns: 10 };
+
+    function statusLedger(): LedgerGateway {
+      return {
+        execute: vi.fn(async (scenario: Scenario): Promise<LedgerExecution> => {
+          if (scenario.id === "failing-scenario") {
+            throw new SafeRunError({
+              code: "STELLAR_INSUFFICIENT_BALANCE",
+              message: "Stellar rejected the payment.",
+              category: "stellar",
+              retryable: false,
+            });
+          }
+          return { steps: [], assertions: [] };
+        }),
+      };
+    }
+
+    async function waitForTerminal(app: AppInstance, id: string, status: string) {
+      await vi.waitFor(async () => {
+        const response = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+        expect(response.json().status).toBe(status);
+      });
+    }
+
+    it("returns only runs matching the requested terminal status", async () => {
+      const app = createApp({ config: filterConfig, ledger: statusLedger() });
+      const passed = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      const failed = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "failing-scenario" } });
+      await waitForTerminal(app, passed.json().id, "passed");
+      await waitForTerminal(app, failed.json().id, "failed");
+
+      const passedPage = await app.inject({ method: "GET", url: "/api/v1/runs?status=passed" });
+      expect(passedPage.statusCode).toBe(200);
+      expect(passedPage.json().items.map((run: { id: string }) => run.id)).toEqual([passed.json().id]);
+      expect(passedPage.json().hasMore).toBe(false);
+
+      const failedPage = await app.inject({ method: "GET", url: "/api/v1/runs?status=failed" });
+      expect(failedPage.statusCode).toBe(200);
+      expect(failedPage.json().items.map((run: { id: string }) => run.id)).toEqual([failed.json().id]);
+
+      const cancelledPage = await app.inject({ method: "GET", url: "/api/v1/runs?status=cancelled" });
+      expect(cancelledPage.statusCode).toBe(200);
+      expect(cancelledPage.json().items).toEqual([]);
+      expect(cancelledPage.json().hasMore).toBe(false);
+    });
+
+    it("applies the status filter before pagination with stable hasMore", async () => {
+      let now = Date.parse("2026-02-01T00:00:00.000Z");
+      const app = createApp({ config: filterConfig, ledger: statusLedger(), clock: () => (now += 1_000) });
+      const passedIds: string[] = [];
+      for (let index = 0; index < 3; index += 1) {
+        const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+        passedIds.push(started.json().id as string);
+        await waitForTerminal(app, started.json().id, "passed");
+        const failed = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "failing-scenario" } });
+        await waitForTerminal(app, failed.json().id, "failed");
+      }
+
+      const first = (await app.inject({ method: "GET", url: "/api/v1/runs?status=passed&limit=2" })).json();
+      expect(first.items).toHaveLength(2);
+      expect(first.hasMore).toBe(true);
+
+      const second = (await app.inject({ method: "GET", url: `/api/v1/runs?status=passed&limit=2&offset=${first.nextOffset}` })).json();
+      expect(second.items).toHaveLength(1);
+      expect(second.hasMore).toBe(false);
+
+      const seen = [...first.items, ...second.items].map((run: { id: string }) => run.id);
+      expect(seen).toEqual([...passedIds].reverse());
+    });
+
+    it.each(["running", "pending", "PASSED", "unknown", ""])("rejects unsupported status %j with the standard validation envelope", async (status) => {
+      const response = await createApp({ config: filterConfig }).inject({
+        method: "GET",
+        url: `/api/v1/runs?status=${encodeURIComponent(status)}`,
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error).toMatchObject({ code: "INVALID_REQUEST" });
+      expect(response.json().error.message).toContain("status");
+    });
+  });
+
+  // ── Issue #231: filter run history by scenario ID ────────────────────────
+  describe("run history scenarioId filtering", () => {
+    const filterConfig: AppConfig = { ...config, maxConcurrentRuns: 10 };
+
+    async function waitForTerminal(app: AppInstance, id: string) {
+      await vi.waitFor(async () => {
+        const response = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+        expect(response.json().status).toBe("passed");
+      });
+    }
+
+    it("returns matching runs, an empty page for non-matching, and everything when unfiltered", async () => {
+      const app = createApp({ config: filterConfig });
+      const payment = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      const trustline = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "trustline-setup" } });
+      await waitForTerminal(app, payment.json().id);
+      await waitForTerminal(app, trustline.json().id);
+
+      const matching = await app.inject({ method: "GET", url: "/api/v1/runs?scenarioId=xlm-payment" });
+      expect(matching.statusCode).toBe(200);
+      expect(matching.json().items.map((run: { id: string }) => run.id)).toEqual([payment.json().id]);
+
+      const nonMatching = await app.inject({ method: "GET", url: "/api/v1/runs?scenarioId=does-not-exist" });
+      expect(nonMatching.statusCode).toBe(200);
+      expect(nonMatching.json().items).toEqual([]);
+      expect(nonMatching.json().hasMore).toBe(false);
+
+      const unfiltered = await app.inject({ method: "GET", url: "/api/v1/runs" });
+      expect(unfiltered.json().items).toHaveLength(2);
+    });
+
+    it("rejects an empty scenarioId value", async () => {
+      const response = await createApp({ config: filterConfig }).inject({ method: "GET", url: "/api/v1/runs?scenarioId=" });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("INVALID_REQUEST");
+    });
+  });
+
+  // ── Issue #232: filter run history by creation-time range ────────────────
+  describe("run history creation-time range filtering", () => {
+    const filterConfig: AppConfig = { ...config, maxConcurrentRuns: 10 };
+
+    async function waitForTerminal(app: AppInstance, id: string) {
+      await vi.waitFor(async () => {
+        const response = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+        expect(response.json().status).toBe("passed");
+      });
+    }
+
+    it("applies inclusive lower and exclusive upper UTC bounds before pagination", async () => {
+      let now = Date.parse("2026-03-01T00:00:00.000Z");
+      const app = createApp({ config: filterConfig, clock: () => (now += 1_000) });
+      const ids: string[] = [];
+      for (let index = 0; index < 4; index += 1) {
+        const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+        ids.push(started.json().id as string);
+        await waitForTerminal(app, started.json().id);
+      }
+
+      const from = "2026-03-01T00:00:01.000Z";
+      const to = "2026-03-01T00:00:03.000Z";
+      const response = await app.inject({
+        method: "GET",
+        url: `/api/v1/runs?createdFrom=${encodeURIComponent(from)}&createdTo=${encodeURIComponent(to)}`,
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().items.map((run: { id: string }) => run.id)).toEqual([ids[1], ids[0]]);
+      expect(response.json().hasMore).toBe(false);
+    });
+
+    it.each([
+      ["createdFrom=not-a-date"],
+      ["createdTo=not-a-date"],
+      ["createdFrom=2026-03-01"],
+      ["createdFrom=2026-03-01T00:00:00.000Z&createdTo=2026-02-01T00:00:00.000Z"],
+    ])("rejects malformed or reversed ranges for %s with the standard error shape", async (query) => {
+      const response = await createApp({ config: filterConfig }).inject({ method: "GET", url: `/api/v1/runs?${query}` });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error).toMatchObject({ code: "INVALID_REQUEST" });
+      expect(response.json().error.requestId).toBeTruthy();
+    });
+  });
+
+  // ── Issue #233: cursor pagination for run history ────────────────────────
+  describe("run history cursor pagination", () => {
+    const filterConfig: AppConfig = { ...config, maxConcurrentRuns: 10 };
+
+    async function waitForTerminal(app: AppInstance, id: string) {
+      await vi.waitFor(async () => {
+        const response = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+        expect(response.json().status).toBe("passed");
+      });
+    }
+
+    it("traverses forward deterministically while new runs are inserted between pages", async () => {
+      let now = Date.parse("2026-04-01T00:00:00.000Z");
+      const app = createApp({ config: filterConfig, clock: () => (now += 1_000) });
+      const original: string[] = [];
+      for (let index = 0; index < 4; index += 1) {
+        const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+        original.push(started.json().id as string);
+        await waitForTerminal(app, started.json().id);
+      }
+
+      const first = (await app.inject({ method: "GET", url: "/api/v1/runs?limit=2" })).json();
+      expect(first.items).toHaveLength(2);
+      expect(first.hasMore).toBe(true);
+      expect(typeof first.nextCursor).toBe("string");
+
+      const inserted = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      await waitForTerminal(app, inserted.json().id);
+
+      const second = (await app.inject({
+        method: "GET",
+        url: `/api/v1/runs?limit=2&cursor=${encodeURIComponent(first.nextCursor)}`,
+      })).json();
+      expect(second.items).toHaveLength(2);
+      expect(second.hasMore).toBe(false);
+
+      const seen = [...first.items, ...second.items].map((run: { id: string }) => run.id);
+      expect(seen).toEqual([...original].reverse());
+      expect(seen).not.toContain(inserted.json().id);
+    });
+
+    it("keeps the bounded page-size limit and rejects malformed cursors", async () => {
+      const app = createApp({ config: filterConfig });
+      expect((await app.inject({ method: "GET", url: "/api/v1/runs?limit=101" })).statusCode).toBe(400);
+      const malformed = await app.inject({ method: "GET", url: "/api/v1/runs?cursor=not-a-cursor" });
+      expect(malformed.statusCode).toBe(400);
+      expect(malformed.json().error.code).toBe("INVALID_REQUEST");
+    });
+
+    it("keeps the existing offset contract working alongside cursors", async () => {
+      let now = Date.parse("2026-04-02T00:00:00.000Z");
+      const app = createApp({ config: filterConfig, clock: () => (now += 1_000) });
+      const ids: string[] = [];
+      for (let index = 0; index < 3; index += 1) {
+        const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+        ids.push(started.json().id as string);
+        await waitForTerminal(app, started.json().id);
+      }
+      const page = (await app.inject({ method: "GET", url: "/api/v1/runs?limit=2&offset=1" })).json();
+      expect(page.items.map((run: { id: string }) => run.id)).toEqual([ids[1], ids[0]]);
+      expect(page.offset).toBe(1);
+    });
+  });
+
   // ── Issue #236: SSE run status stream ────────────────────────────────────
   describe("run status event stream", () => {
     function parseSse(body: string): Array<{ event: string; data: any }> {

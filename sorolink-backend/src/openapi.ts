@@ -229,17 +229,27 @@ export function openApiDocument() {
         get: {
           operationId: "listRuns",
           summary: "List retained runs",
-          description: "Issue #41: offset-paginated list of retained runs, newest first. `nextOffset` is present only when more runs exist. Out-of-range or non-integer `limit`/`offset` values, and unknown query parameters, return 400 INVALID_REQUEST.",
+          description: [
+            "Issue #41: list of retained runs, newest first, with deterministic ordering.",
+            "Supports offset pagination (`offset`, `nextOffset`) and opaque cursor pagination (`cursor`, `nextCursor`); `nextOffset` and `nextCursor` are present only when more runs exist.",
+            "Optional filters are applied before pagination: `status` (terminal status), `scenarioId`, and inclusive/exclusive UTC creation-time bounds (`createdAfter`, `createdBefore`).",
+            "Out-of-range or non-integer `limit`/`offset` values, unsupported `status` values, malformed `scenarioId`, malformed or reversed time ranges, malformed cursors, and unknown query parameters return 400 INVALID_REQUEST.",
+          ].join(" "),
           parameters: [
             { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 20 } },
             { name: "offset", in: "query", schema: { type: "integer", minimum: 0, default: 0 } },
+            { name: "cursor", in: "query", required: false, schema: { type: "string" }, description: "Opaque cursor returned as `nextCursor` by a previous page. Malformed cursors return 400 INVALID_REQUEST." },
+            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["passed", "failed", "cancelled"] }, description: "Filter by terminal run status. Unsupported values return 400 INVALID_REQUEST." },
+            { name: "scenarioId", in: "query", required: false, schema: { type: "string", pattern: "^[a-z0-9-]+$" }, description: "Filter by scenario ID. Malformed values return 400 INVALID_REQUEST." },
+            { name: "createdAfter", in: "query", required: false, schema: { type: "string", format: "date-time" }, description: "Exclusive lower bound on run creation time (UTC ISO-8601). Malformed values, or a range where the lower bound is not before the upper bound, return 400 INVALID_REQUEST." },
+            { name: "createdBefore", in: "query", required: false, schema: { type: "string", format: "date-time" }, description: "Inclusive upper bound on run creation time (UTC ISO-8601). Malformed values, or a reversed range, return 400 INVALID_REQUEST." },
           ],
           responses: {
             "200": {
               description: "Page of run reports",
-              content: { "application/json": { schema: { type: "object", required: ["items", "limit", "offset"], properties: { items: { type: "array", items: { $ref: "#/components/schemas/RunReport" } }, limit: { type: "integer" }, offset: { type: "integer" }, nextOffset: { type: "integer" } } } } },
+              content: { "application/json": { schema: { type: "object", required: ["items", "limit", "offset"], properties: { items: { type: "array", items: { $ref: "#/components/schemas/RunReport" } }, limit: { type: "integer" }, offset: { type: "integer" }, nextOffset: { type: "integer" }, nextCursor: { type: "string" }, hasMore: { type: "boolean" } } } } },
             },
-            "400": { description: "INVALID_REQUEST — limit outside 1–100, negative or non-integer offset, or unknown query parameter", ...apiErrorContent },
+            "400": { description: "INVALID_REQUEST — limit outside 1–100, negative or non-integer offset, unsupported status, malformed scenarioId, malformed or reversed time range, malformed cursor, or unknown query parameter", ...apiErrorContent },
           },
         },
       },
