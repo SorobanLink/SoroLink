@@ -8,6 +8,8 @@ export const SCENARIO_LIMITS = {
   steps: 20,
   assertions: 20,
   definitionBytes: 16_384,
+  /** Issue #322: maximum number of intermediate assets in a path payment. */
+  pathAssets: 5,
 } as const;
 
 const id = { type: "string", pattern: "^[a-z][a-z0-9-]{0,63}$", maxLength: 64 } as const;
@@ -57,8 +59,8 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "asset"], properties: { id, type: { const: "changeTrust" }, account: id, asset: id, limit: nonNegativeAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "asset", "amount"], properties: { id, type: { const: "payment" }, from: id, to: id, asset: id, amount: positiveAmount, memo, timeBoundOffsetSeconds: { type: "integer", minimum: -300, maximum: 300 } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "amount", "price"], properties: { id, type: { const: "manageSellOffer" }, account: id, sellingAsset: id, buyingAsset: id, amount: positiveAmount, price: positiveAmount } },
-        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
-        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: SCENARIO_LIMITS.pathAssets, items: id } } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: SCENARIO_LIMITS.pathAssets, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "startingBalance"], properties: { id, type: { const: "createAccount" }, from: id, to: id, startingBalance: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "sponsor", "sponsored"], properties: { id, type: { const: "beginSponsoringFutureReserves" }, sponsor: id, sponsored: id } },
         { type: "object", additionalProperties: false, required: ["id", "type", "sponsored"], properties: { id, type: { const: "endSponsoringFutureReserves" }, sponsored: id } },

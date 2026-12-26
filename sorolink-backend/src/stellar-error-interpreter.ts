@@ -237,6 +237,21 @@ const OPERATION_CODE_INTERPRETATIONS: Record<string, StellarErrorInterpretation>
     ],
     retryable: true,
   },
+  op_too_few_offers: {
+    summary: "No available path payment route",
+    explanation: "The path payment could not find a chain of offers that satisfies the requested destination amount.",
+    causes: [
+      "No matching offer exists for one of the path hops",
+      "Orderbook liquidity is insufficient for the requested amount",
+      "Path assets or issuers do not match the offers on the ledger"
+    ],
+    suggestions: [
+      "Create or fund the missing offers in the orderbook",
+      "Verify the path assets and issuers",
+      "Reduce the destination amount or raise sendMax"
+    ],
+    retryable: false,
+  },
   op_no_issuer: {
     summary: "Asset issuer does not exist",
     explanation: "The asset's issuing account does not exist on the network.",
@@ -343,6 +358,7 @@ const STABLE_OPERATION_ERROR_CODES: Record<string, string> = {
   op_no_trust: "STELLAR_TRUSTLINE_NOT_FOUND",
   op_underfunded: "STELLAR_INSUFFICIENT_BALANCE",
   op_line_full: "STELLAR_TRUSTLINE_LIMIT_EXCEEDED",
+  op_too_few_offers: "STELLAR_NO_PATH_FOUND",
   op_no_issuer: "STELLAR_ISSUER_NOT_FOUND",
   op_low_reserve: "STELLAR_INSUFFICIENT_RESERVE",
   op_not_authorized: "STELLAR_ASSET_NOT_AUTHORIZED",

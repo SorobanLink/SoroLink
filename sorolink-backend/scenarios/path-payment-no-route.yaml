@@ -1,0 +1,57 @@
+schemaVersion: 1
+id: path-payment-no-route
+version: "1.0.0"
+name: Strict-receive path payment with no available route
+description: Attempt a strict-receive path payment through an isolated generated market that has no matching offer, and assert the exact no-route failure with unchanged balances.
+network: testnet
+accounts:
+  - id: sender
+    generate: true
+    fund: true
+  - id: recipient
+    generate: true
+    fund: true
+  - id: issuer
+    generate: true
+    fund: true
+assets:
+  - id: xlm
+    type: native
+  - id: eur
+    type: issued
+    code: EUR
+    issuer: issuer
+  - id: usdc
+    type: issued
+    code: USDC
+    issuer: issuer
+steps:
+  - id: recipient-trusts-usdc
+    type: changeTrust
+    account: recipient
+    asset: usdc
+    limit: "1000"
+  - id: pay-usdc-through-eur
+    type: pathPaymentStrictReceive
+    from: sender
+    to: recipient
+    sendAsset: xlm
+    sendMax: "10"
+    destAsset: usdc
+    destAmount: "5"
+    path:
+      - eur
+assertions:
+  - type: stepFailedWith
+    step: pay-usdc-through-eur
+    transactionCode: tx_failed
+    operationCodes:
+      - op_too_few_offers
+  - type: balanceEquals
+    account: recipient
+    asset: usdc
+    amount: "0"
+  - type: balanceChangedBy
+    account: sender
+    asset: xlm
+    amount: "0"
