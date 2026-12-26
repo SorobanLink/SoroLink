@@ -59,6 +59,7 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "asset"], properties: { id, type: { const: "changeTrust" }, account: id, asset: id, limit: nonNegativeAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "asset", "amount"], properties: { id, type: { const: "payment" }, from: id, to: id, asset: id, amount: positiveAmount, memo, timeBoundOffsetSeconds: { type: "integer", minimum: -300, maximum: 300 } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "amount", "price"], properties: { id, type: { const: "manageSellOffer" }, account: id, sellingAsset: id, buyingAsset: id, amount: positiveAmount, price: positiveAmount } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "buyAmount", "price"], properties: { id, type: { const: "manageBuyOffer" }, account: id, sellingAsset: id, buyingAsset: id, buyAmount: positiveAmount, price: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: SCENARIO_LIMITS.pathAssets, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: SCENARIO_LIMITS.pathAssets, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "startingBalance"], properties: { id, type: { const: "createAccount" }, from: id, to: id, startingBalance: positiveAmount } },
@@ -201,6 +202,7 @@ function validateAmounts(scenario: ScenarioDefinition): void {
     if (step.type === "createAccount") values.push([`step ${step.id} startingBalance`, step.startingBalance]);
     if ("limit" in step && step.limit) values.push([`step ${step.id} limit`, step.limit]);
     if (step.type === "manageSellOffer") values.push([`step ${step.id} price`, step.price]);
+    if (step.type === "manageBuyOffer") values.push([`step ${step.id} buyAmount`, step.buyAmount], [`step ${step.id} price`, step.price]);
     if (step.type === "pathPaymentStrictReceive") values.push([`step ${step.id} sendMax`, step.sendMax], [`step ${step.id} destAmount`, step.destAmount]);
     if (step.type === "pathPaymentStrictSend") values.push([`step ${step.id} sendAmount`, step.sendAmount], [`step ${step.id} destMin`, step.destMin]);
   }
@@ -247,6 +249,11 @@ function validateReferences(scenario: ScenarioDefinition): void {
       if (!accounts.has(step.to)) issues.push(`step ${step.id} references unknown destination account ${step.to}`);
       if (!assets.has(step.asset)) issues.push(`step ${step.id} references unknown asset ${step.asset}`);
     } else if (step.type === "manageSellOffer") {
+      if (!accounts.has(step.account)) issues.push(`step ${step.id} references unknown account ${step.account}`);
+      if (!assets.has(step.sellingAsset)) issues.push(`step ${step.id} references unknown selling asset ${step.sellingAsset}`);
+      if (!assets.has(step.buyingAsset)) issues.push(`step ${step.id} references unknown buying asset ${step.buyingAsset}`);
+      if (step.sellingAsset === step.buyingAsset) issues.push(`step ${step.id} must sell and buy different assets`);
+    } else if (step.type === "manageBuyOffer") {
       if (!accounts.has(step.account)) issues.push(`step ${step.id} references unknown account ${step.account}`);
       if (!assets.has(step.sellingAsset)) issues.push(`step ${step.id} references unknown selling asset ${step.sellingAsset}`);
       if (!assets.has(step.buyingAsset)) issues.push(`step ${step.id} references unknown buying asset ${step.buyingAsset}`);
