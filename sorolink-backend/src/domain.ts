@@ -25,6 +25,7 @@ export type ScenarioStep =
   | { id: string; type: "createAccount"; from: string; to: string; startingBalance: string }
   | { id: string; type: "payment"; from: string; to: string; asset: string; amount: string; memo?: string; timeBoundOffsetSeconds?: number }
   | { id: string; type: "manageSellOffer"; account: string; sellingAsset: string; buyingAsset: string; amount: string; price: string }
+  | { id: string; type: "manageBuyOffer"; account: string; sellingAsset: string; buyingAsset: string; buyAmount: string; price: string }
   | { id: string; type: "pathPaymentStrictReceive"; from: string; to: string; sendAsset: string; sendMax: string; destAsset: string; destAmount: string; path: string[] }
   | { id: string; type: "pathPaymentStrictSend"; from: string; to: string; sendAsset: string; sendAmount: string; destAsset: string; destMin: string; path: string[] }
   | { id: string; type: "beginSponsoringFutureReserves"; sponsor: string; sponsored: string }

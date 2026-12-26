@@ -292,6 +292,15 @@ export class StellarTestnetGateway implements LedgerGateway {
       })], signal);
       return transactionStep(definition.id, definition.type, response);
     }
+    if (definition.type === "manageBuyOffer") {
+      const response = await this.submit(required(accounts, definition.account), [Operation.manageBuyOffer({
+        selling: required(assets, definition.sellingAsset),
+        buying: required(assets, definition.buyingAsset),
+        buyAmount: definition.buyAmount,
+        price: definition.price,
+      })], signal);
+      return transactionStep(definition.id, definition.type, response);
+    }
 
     const path = definition.path.map((assetId) => required(assets, assetId));
     const operation = definition.type === "pathPaymentStrictReceive"
@@ -541,6 +550,7 @@ export class StellarTestnetGateway implements LedgerGateway {
     ReturnType<typeof Operation.payment> |
     ReturnType<typeof Operation.changeTrust> |
     ReturnType<typeof Operation.manageSellOffer> |
+    ReturnType<typeof Operation.manageBuyOffer> |
     ReturnType<typeof Operation.pathPaymentStrictReceive> |
     ReturnType<typeof Operation.pathPaymentStrictSend>
   >, signal: AbortSignal, memo?: string, baseFeeStroops?: number) {
