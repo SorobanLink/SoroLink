@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { unlinkSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -107,6 +107,86 @@ describe("Packaging and distribution smoke tests (#58)", () => {
     } finally {
       try {
         unlinkSync(resolve(__dirname, "..", tarball));
+      } catch {}
+    }
+  });
+
+  it("packed tarball ships required files and dependency metadata", async () => {
+    const cliRoot = resolve(__dirname, "..");
+    const tarball = execFileSync("npm", ["pack"], { cwd: cliRoot, encoding: "utf-8" })
+      .trim()
+      .split("\n")
+      .pop() as string;
+    const tarballPath = resolve(cliRoot, tarball);
+    try {
+      const contents = execFileSync("tar", ["-tf", tarballPath], { encoding: "utf-8" });
+      expect(contents).toContain("package/package.json");
+      expect(contents).toContain("package/dist/cli.js");
+      expect(contents).toContain("package/README.md");
+
+      const extractDir = await mkdtemp(join(tmpdir(), "sorolink-pack-meta-"));
+      try {
+        execFileSync("tar", ["-xf", tarballPath, "-C", extractDir]);
+        const manifest = JSON.parse(
+          await readFile(join(extractDir, "package", "package.json"), "utf-8"),
+        );
+        expect(manifest.name).toBe("@sorolink/cli");
+        expect(manifest.bin).toEqual({ sorolink: "./dist/cli.js" });
+        expect(manifest.files).toEqual(["dist"]);
+        expect(manifest.dependencies).toMatchObject({
+          "@sorolink/backend": "file:../sorolink-backend",
+          yaml: expect.any(String),
+        });
+        expect(manifest.devDependencies).toBeDefined();
+      } finally {
+        await rm(extractDir, { recursive: true, force: true });
+      }
+    } finally {
+      try {
+        unlinkSync(tarballPath);
+      } catch {}
+    }
+  });
+
+  it("installs the packed tarball into a temporary consumer project and runs --help and list", async () => {
+    const cliRoot = resolve(__dirname, "..");
+    const tarball = execFileSync("npm", ["pack"], { cwd: cliRoot, encoding: "utf-8" })
+      .trim()
+      .split("\n")
+      .pop() as string;
+    const tarballPath = resolve(cliRoot, tarball);
+    const consumerDir = await mkdtemp(join(tmpdir(), "sorolink-consumer-"));
+    try {
+      await writeFile(
+        join(consumerDir, "package.json"),
+        JSON.stringify({ name: "sorolink-consumer", private: true, version: "1.0.0" }),
+        "utf-8",
+      );
+      await execFileAsync(
+        "npm",
+        [
+          "install",
+          "--offline",
+          "--no-audit",
+          "--no-fund",
+          "--ignore-scripts",
+          tarballPath,
+        ],
+        { cwd: consumerDir },
+      );
+
+      const binPath = join(consumerDir, "node_modules", ".bin", "sorolink");
+      const help = await execFileAsync(binPath, ["--help"], { cwd: consumerDir });
+      expect(help.stderr).toBe("");
+      expect(help.stdout).toContain("sorolink - Stellar Testnet scenario testing toolkit");
+
+      const list = await execFileAsync(binPath, ["list"], { cwd: consumerDir });
+      expect(list.stderr).toBe("");
+      expect(list.stdout).toContain("Bundled Scenarios");
+    } finally {
+      await rm(consumerDir, { recursive: true, force: true });
+      try {
+        unlinkSync(tarballPath);
       } catch {}
     }
   });
