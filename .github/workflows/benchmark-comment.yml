@@ -27,7 +27,7 @@ jobs:
         id: download
         # Missing when the benchmark itself did not finish; there is nothing to report then.
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: benchmark-results
           path: ${{ runner.temp }}/benchmark-results
@@ -43,7 +43,7 @@ jobs:
             > "$RUNNER_TEMP/comment.md" || [ $? -eq 1 ]
       - name: Create or update comment
         if: steps.download.outcome == 'success'
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const { readFileSync } = require("node:fs");
